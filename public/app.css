@@ -48,11 +48,12 @@ body {
   box-shadow: 0 1px 3px rgba(0,0,0,.2);
   z-index: 1;
 }
-.who { flex: 1; min-width: 0; }
-.who h1 { margin: 0; font-size: 16px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.who p { margin: 0; font-size: 13px; opacity: .85; }
-.brand { height: 26px; width: auto; opacity: .95; }
-@media (max-width: 340px) { .brand { display: none; } }
+.brand { height: 34px; width: auto; display: block; }
+.topbar h1 { margin: 0; }
+#status { margin: 0 0 0 auto; font-size: 13px; opacity: .9; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+#status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #25d366; }
+#status.off::before { background: #b0b3c5; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 /* Área de mensagens */
 .chat {
@@ -272,7 +273,8 @@ body {
 .media-loc .pin { font-size: 26px; }
 .media-loc b { display: block; font-size: 14px; }
 .media-loc small { color: var(--muted); }
-.msg.has-media > p:empty, .msg > p:has(> .meta:only-child) { line-height: 0; }
+/* balão só com mídia: a linha do horário não ocupa espaço extra */
+.msg > p.empty { line-height: 0; }
 
 /* Citação */
 .quote {

@@ -124,4 +124,5 @@ test('fromOpa: anexos e textos', () => {
   assert.deepEqual(fromOpa({ tipo: 'localizacao', mensagem: { latitude: 1, longitude: 2 } }).location, { latitude: 1, longitude: 2, address: '' });
   assert.equal(fromOpa({ mensagem: 'oi' }).text, 'oi');
   assert.equal(fromOpa({}).text, '');
+  assert.equal(fromOpa({ mensagem: 'foto.jpg', objeto: { _id: 'x', signature: 's', nome: 'foto.jpg' } }).text, '');
 });

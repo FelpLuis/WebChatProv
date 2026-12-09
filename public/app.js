@@ -42,9 +42,16 @@
 
   // ---------- formatação estilo WhatsApp (texto sempre escapado antes) ----------
   const esc = (t) => t.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  // O Opa manda texto com HTML simples (<b>, <br>, &nbsp;…): decodifica entidades, escapa tudo e
+  // devolve só tags de formatação sem atributos.
+  const decoder = document.createElement('textarea');
   function fmt(t) {
+    decoder.innerHTML = t; t = decoder.value;
     const wrap = (mark, tag) => (h) => h.replace(new RegExp(`(^|[\\s(])\\${mark}(\\S(?:[^${mark}\\n]*\\S)?)\\${mark}(?=$|[\\s).,!?:;])`, 'g'), `$1<${tag}>$2</${tag}>`);
-    let h = esc(t).replace(/```([\s\S]+?)```/g, '<code>$1</code>');
+    let h = esc(t).replace(/```([\s\S]+?)```/g, '<code>$1</code>')
+      .replace(/&lt;br\s*\/?&gt;/gi, '\n')
+      .replace(/&lt;(\/?)(b|strong|i|em|s|strike|del|u|code)&gt;/gi, '<$1$2>')
+      .replace(/&lt;\/?(p|div|span)&gt;/gi, '');
     h = wrap('*', 'b')(wrap('_', 'i')(wrap('~', 's')(h)));
     return h.replace(/\bhttps?:\/\/[^\s<]+[^\s<.,!?;:)]/g, (u) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
   }
@@ -138,7 +145,9 @@
       el.append(a);
     }
     const p = document.createElement('p');
-    p.innerHTML = m.text ? fmt(m.text) : '';
+    const text = m.attachment && m.text?.trim() === m.attachment.name ? '' : m.text;
+    p.innerHTML = text ? fmt(text) : '';
+    if (!text) p.className = 'empty';
     const meta = document.createElement('span');
     meta.className = 'meta';
     p.append(meta);
@@ -225,7 +234,8 @@
 
   function setStatus(s) {
     const open = s.status === 'open';
-    statusEl.textContent = open ? 'online' : 'atendimento encerrado';
+    statusEl.textContent = open ? 'online' : 'encerrado';
+    statusEl.classList.toggle('off', !open);
     composer.hidden = !open;
     closedBar.hidden = open;
     if (!open) { stopPolling(); endReply(); stopRecording(false); }
