@@ -22,6 +22,8 @@ Não usa os tokens do "canal API".
    No iPhone (iOS 16.4+) só funciona com o site adicionado à Tela de Início.
 6. **Link de instalação:** `https://converse.updown.com.br/app` mostra a tela "instalar app" (botão no Android/PC,
    passo a passo no iPhone) e depois segue para o webchat. Instalação exige HTTPS.
+   Para já abrir com nome e telefone preenchidos: `/app?nome=Maria%20Silva&tel=5511987654321`
+   (o `55` do início é removido; também funciona em `/?nome=…&tel=…`).
 
 ## Rodar localmente
 

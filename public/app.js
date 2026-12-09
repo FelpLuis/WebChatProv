@@ -326,6 +326,24 @@
       : d;
   });
 
+  // Link com os dados do contato (ex.: /app?nome=Maria%20Silva&tel=5511987654321): já preenche o formulário.
+  // Fica salvo no aparelho para o app instalado (Android) também abrir preenchido.
+  const q = new URLSearchParams(location.search);
+  const PREFILL = 'updown_prefill';
+  if (q.has('nome') || q.has('tel') || q.has('telefone')) {
+    let tel = (q.get('tel') || q.get('telefone') || '').replace(/\D/g, '');
+    if (/^55\d{10,11}$/.test(tel)) tel = tel.slice(2); // número do WhatsApp vem com o 55 do Brasil
+    localStorage.setItem(PREFILL, JSON.stringify({ nome: (q.get('nome') || '').trim().slice(0, 80), tel }));
+    history.replaceState(null, '', location.pathname); // tira nome/telefone da barra de endereço
+  }
+  try {
+    const pre = JSON.parse(localStorage.getItem(PREFILL) || 'null');
+    if (pre) {
+      if (pre.nome) $('nome').value = pre.nome;
+      if (pre.tel) { telEl.value = pre.tel; telEl.dispatchEvent(new Event('input')); }
+    }
+  } catch {}
+
   startForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const err = $('startError');
@@ -339,6 +357,7 @@
     try {
       const data = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ nome, telefone }) });
       state = { token: data.token, lastSeq: 0 };
+      localStorage.removeItem(PREFILL);
       begin(data.messages, data.session);
     } catch (ex) {
       err.textContent = ex.message;
