@@ -255,7 +255,8 @@ if (require.main === module) {
   for (const k of ['opaInboundUrl', 'opaAuthToken', 'opaSecurityToken', 'opaWebhookKey']) {
     if (!cfg[k]) console.warn(`[config] ${k} não definido — veja .env.example`);
   }
-  createServer().listen(cfg.port, () => console.log(`Webchat updown em http://localhost:${cfg.port}`));
+  const host = process.env.HOST || undefined; // em produção HOST=127.0.0.1: só o nginx acessa (o X-Forwarded-For vem dele)
+  createServer().listen(cfg.port, host, () => console.log(`Webchat updown em http://${host || "localhost"}:${cfg.port}`));
 }
 
 module.exports = { createServer, parseOpaEvent, cfg, load, _sessions: () => sessions };

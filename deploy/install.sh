@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Instala ou atualiza o webchat updown em Debian 12 / Ubuntu 22.04+ (container LXC ou VM).
+# Rodar como root DENTRO da máquina. Rodar de novo = atualizar para a versão mais nova do repositório.
+#
+# Variáveis opcionais: DOMAIN, BRANCH, REPO, HTTPS=1 + EMAIL (certificado Let's Encrypt),
+# e para não perguntar: OPA_INBOUND_URL, OPA_AUTH_TOKEN, OPA_SECURITY_TOKEN, OPA_WEBHOOK_KEY.
+set -euo pipefail
+
+DOMAIN=${DOMAIN:-converse.updown.com.br}
+SERVER_IP=${SERVER_IP:-190.111.110.14}
+REPO=${REPO:-https://github.com/FelpLuis/WebChatProv.git}
+BRANCH=${BRANCH:-claude/lucid-hopper-2i16e6}
+APP=updown-webchat
+APP_DIR=/opt/$APP
+DATA_DIR=/var/lib/$APP
+ENV_FILE=/etc/$APP.env
+PORT=3000
+
+log() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+warn() { printf '\033[1;33m[aviso] %s\033[0m\n' "$*"; }
+[ "$(id -u)" -eq 0 ] || { echo "Rode como root."; exit 1; }
+
+log "Instalando pacotes (git, nginx, Node.js 22)"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq ca-certificates curl git nginx >/dev/null
+if ! node -v 2>/dev/null | grep -qE '^v(2[2-9]|[3-9][0-9])\.'; then
+  curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null
+  apt-get install -y -qq nodejs >/dev/null
+fi
+echo "Node $(node -v)"
+
+log "Baixando o código ($BRANCH)"
+id "$APP" >/dev/null 2>&1 || useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$APP"
+install -d -o "$APP" -g "$APP" -m 750 "$DATA_DIR"
+if [ -d "$APP_DIR/.git" ]; then
+  git -C "$APP_DIR" fetch -q --depth 1 origin "$BRANCH"
+  git -C "$APP_DIR" reset -q --hard FETCH_HEAD   # pasta só de código; as conversas ficam em $DATA_DIR
+else
+  git clone -q --depth 1 --branch "$BRANCH" "$REPO" "$APP_DIR"
+fi
+echo "Versão: $(git -C "$APP_DIR" log -1 --format='%h %s')"
+
+if [ ! -f "$ENV_FILE" ]; then
+  log "Configuração do Opa! Suite (fica só em $ENV_FILE, legível apenas pelo root)"
+  ask() { # ask VAR "pergunta" [secreto]
+    local v=${!1:-}
+    if [ -z "$v" ]; then
+      if [ -n "${3:-}" ]; then read -rsp "$2: " v </dev/tty; echo; else read -rp "$2: " v </dev/tty; fi
+    fi
+    printf -v "$1" '%s' "$v"
+  }
+  ask OPA_AUTH_TOKEN "Token de autenticação do Opa!" s
+  ask OPA_SECURITY_TOKEN "Token de segurança" s
+  ask OPA_WEBHOOK_KEY "API de envio de mensagens (URL completa ou só o código final)"
+  ask OPA_INBOUND_URL "URL do Opa que recebe as mensagens do cliente (Enter para deixar em branco)"
+  OPA_WEBHOOK_KEY=${OPA_WEBHOOK_KEY##*/}
+  (umask 077; cat >"$ENV_FILE" <<EOF
+OPA_INBOUND_URL=$OPA_INBOUND_URL
+OPA_AUTH_TOKEN=$OPA_AUTH_TOKEN
+OPA_SECURITY_TOKEN=$OPA_SECURITY_TOKEN
+OPA_WEBHOOK_KEY=$OPA_WEBHOOK_KEY
+EOF
+  )
+else
+  echo "Usando a configuração existente em $ENV_FILE"
+fi
+# shellcheck disable=SC1090
+. "$ENV_FILE"
+[ -n "${OPA_INBOUND_URL:-}" ] || warn "OPA_INBOUND_URL vazio: as mensagens não chegarão ao Opa até você preencher em $ENV_FILE e rodar: systemctl restart $APP"
+
+log "Serviço systemd"
+cat >/etc/systemd/system/$APP.service <<EOF
+[Unit]
+Description=Webchat updown internet (Opa! Suite)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$APP
+Group=$APP
+WorkingDirectory=$APP_DIR
+EnvironmentFile=$ENV_FILE
+Environment=HOST=127.0.0.1 PORT=$PORT DATA_FILE=$DATA_DIR/sessions.json
+ExecStart=$(command -v node) $APP_DIR/server.js
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable -q "$APP"
+systemctl restart "$APP"
+
+log "nginx para $DOMAIN"
+cat >/etc/nginx/sites-available/$APP <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $DOMAIN;
+    client_max_body_size 64k;
+
+    location / {
+        proxy_pass http://127.0.0.1:$PORT;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 30s;
+    }
+}
+EOF
+ln -sf /etc/nginx/sites-available/$APP /etc/nginx/sites-enabled/$APP
+nginx -t -q
+systemctl enable -q nginx
+systemctl reload nginx || systemctl restart nginx
+if command -v ufw >/dev/null && ufw status | grep -q active; then ufw allow 'Nginx Full' >/dev/null; fi
+
+if [ "${HTTPS:-0}" = 1 ]; then
+  log "Certificado HTTPS (Let's Encrypt)"
+  [ -n "${EMAIL:-}" ] || { warn "Defina EMAIL=seu@email para emitir o certificado"; exit 1; }
+  apt-get install -y -qq certbot python3-certbot-nginx >/dev/null
+  certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos -m "$EMAIL" --redirect
+fi
+
+log "Verificando"
+for _ in $(seq 1 15); do curl -fsS -o /dev/null "http://127.0.0.1:$PORT/" && break; sleep 1; done
+curl -fsS -o /dev/null "http://127.0.0.1:$PORT/" || { warn "O serviço não respondeu. Veja: journalctl -u $APP -n 50"; exit 1; }
+curl -fsS -o /dev/null -H "Host: $DOMAIN" http://127.0.0.1/ || { warn "nginx não respondeu"; exit 1; }
+echo "Serviço e nginx OK."
+resolved=$(getent ahostsv4 "$DOMAIN" | awk 'NR==1{print $1}' || true)
+[ "$resolved" = "$SERVER_IP" ] || warn "DNS: $DOMAIN aponta para '${resolved:-nada}', esperado $SERVER_IP. Crie/ajuste o registro A."
+
+scheme=http; [ "${HTTPS:-0}" = 1 ] && scheme=https
+cat <<EOF
+
+Pronto!
+  Webchat:  $scheme://$DOMAIN/
+  Cadastre no Opa (campo "API de envio de mensagens"):
+            $scheme://$DOMAIN/integracoes/opa/mensagens/$OPA_WEBHOOK_KEY
+
+  Logs:       journalctl -u $APP -f
+  Configurar: nano $ENV_FILE  &&  systemctl restart $APP
+  Atualizar:  bash $APP_DIR/deploy/install.sh
+EOF
