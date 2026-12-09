@@ -210,8 +210,41 @@
   function endReply() { replyTo = null; $('replyBar').hidden = true; }
   $('replyClose').onclick = endReply;
 
-  function render(messages) {
+  // ---------- notificação de mensagem do atendente ----------
+  const baseTitle = document.title;
+  let unread = 0, audio = null, swReg = null;
+  if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js').then((r) => { swReg = r; }).catch(() => {});
+  // Áudio e permissão de notificação só podem ser liberados num gesto do usuário.
+  function unlockAlerts() {
+    try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch {}
+    if (window.Notification && Notification.permission === 'default' && window.isSecureContext) Notification.requestPermission().catch(() => {});
+  }
+  document.addEventListener('pointerdown', unlockAlerts, { once: true });
+  function beep() {
+    if (!audio || audio.state !== 'running') return;
+    const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+    o.frequency.setValueAtTime(880, t); o.frequency.setValueAtTime(1320, t + 0.12);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.25, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
+    o.connect(g).connect(audio.destination); o.start(t); o.stop(t + 0.32);
+  }
+  function notify(m) {
+    beep();
+    if (!document.hidden && document.hasFocus()) return;
+    navigator.vibrate?.([120, 60, 120]);
+    document.title = `(${++unread}) Nova mensagem · ${baseTitle}`;
+    if (!window.Notification || Notification.permission !== 'granted') return;
+    const body = m.text?.replace(/<[^>]+>/g, '').trim() || (m.attachment ? '📎 ' + m.attachment.name : m.location ? '📍 Localização' : 'Nova mensagem');
+    const opts = { body: body.slice(0, 140), icon: '/assets/icon-512.png', badge: '/assets/icon-512.png', tag: 'updown-webchat', renotify: true };
+    const title = m.name || 'updown internet';
+    (swReg ? swReg.showNotification(title, opts) : Promise.resolve(new Notification(title, opts))).catch(() => {});
+  }
+  const clearUnread = () => { if (!document.hidden) { unread = 0; document.title = baseTitle; } };
+  document.addEventListener('visibilitychange', clearUnread);
+  window.addEventListener('focus', clearUnread);
+
+  function render(messages, silent) {
     const nearBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 120;
+    let incoming = null;
     for (const m of messages) {
       state.lastSeq = Math.max(state.lastSeq || 0, m.seq);
       if (shown.has(m.seq)) continue;
@@ -219,7 +252,9 @@
       const pending = m.clientId && chat.querySelector(`[data-client-id="${CSS.escape(m.clientId)}"]`);
       if (pending) { markSent(pending, m); continue; }
       bubble(m, m.from === 'client' ? 'sent' : '');
+      if (!silent && m.from === 'agent') incoming = m;
     }
+    if (incoming) notify(incoming);
     persist();
     if (nearBottom || messages.some((m) => m.from === 'client')) scrollDown();
   }
@@ -258,7 +293,7 @@
   }
   function startPolling() {
     stopPolling();
-    const tick = () => { poll(); pollTimer = setTimeout(tick, document.hidden ? 15000 : 3000); };
+    const tick = () => { poll(); pollTimer = setTimeout(tick, document.hidden ? 5000 : 3000); };
     tick();
   }
   function stopPolling() { clearTimeout(pollTimer); }
@@ -297,7 +332,7 @@
 
   function begin(messages, session) {
     startForm.remove();
-    render(messages);
+    render(messages, true);
     setStatus(session);
     if (session.status === 'open') { startPolling(); textEl.focus({ preventScroll: true }); }
     scrollDown();
