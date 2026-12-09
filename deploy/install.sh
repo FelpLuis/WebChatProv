@@ -3,7 +3,7 @@
 # Rodar como root DENTRO da máquina. Rodar de novo = atualizar para a versão mais nova do repositório.
 #
 # Variáveis opcionais: DOMAIN, BRANCH, REPO, HTTPS=1 + EMAIL (certificado Let's Encrypt),
-# PORT (porta interna do app, padrão 3080), e para não perguntar: OPA_INBOUND_URL, OPA_AUTH_TOKEN, OPA_SECURITY_TOKEN, OPA_WEBHOOK_KEY.
+# PORT (porta interna do app, padrão 38090), e para não perguntar: OPA_INBOUND_URL, OPA_AUTH_TOKEN, OPA_SECURITY_TOKEN, OPA_WEBHOOK_KEY.
 set -euo pipefail
 
 DOMAIN=${DOMAIN:-converse.updown.com.br}
@@ -16,16 +16,20 @@ DATA_DIR=/var/lib/$APP
 ENV_FILE=/etc/$APP.env
 # mantém a porta da instalação anterior nas atualizações
 PORT=${PORT:-$(sed -n "s/.* PORT=\([0-9]*\).*/\1/p" /etc/systemd/system/updown-webchat.service 2>/dev/null)}
-PORT=${PORT:-3080}
+PORT=${PORT:-38090}
 
 log() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m[aviso] %s\033[0m\n' "$*"; }
 [ "$(id -u)" -eq 0 ] || { echo "Rode como root."; exit 1; }
+busy() { ss -ltnpH "sport = :$1"; }
+# Se o Caddy já atende a porta 80, ele vira o proxy do webchat; senão, instalamos o nginx.
+if busy 80 | grep -q '"caddy"'; then PROXY=caddy; else PROXY=nginx; fi
 
-log "Instalando pacotes (git, nginx, Node.js 22)"
+log "Instalando pacotes (git, Node.js; proxy: $PROXY)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq ca-certificates curl git nginx >/dev/null
+apt-get install -y -qq ca-certificates curl git >/dev/null
+[ "$PROXY" = nginx ] && apt-get install -y -qq nginx >/dev/null
 if ! node -v 2>/dev/null | grep -qE '^v(2[0-9]|[3-9][0-9])\.'; then # o servidor roda em Node 20+
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null
   apt-get install -y -qq nodejs >/dev/null
@@ -95,13 +99,45 @@ EOF
 systemctl daemon-reload
 systemctl enable -q "$APP"
 systemctl stop "$APP" 2>/dev/null || true
-busy() { ss -ltnpH "sport = :$1"; }
 if [ -n "$(busy "$PORT")" ]; then
   warn "A porta $PORT já está em uso por outro programa:"; busy "$PORT"
-  echo "Rode de novo escolhendo outra porta, ex.: PORT=3090 bash $APP_DIR/deploy/install.sh"; exit 1
+  echo "Rode de novo escolhendo outra porta, ex.: PORT=38091 bash $APP_DIR/deploy/install.sh"; exit 1
 fi
 systemctl restart "$APP"
 
+if [ "$PROXY" = caddy ]; then
+  log "Caddy para $DOMAIN"
+  pid=$(busy 80 | grep -o '"caddy",pid=[0-9]*' | head -1 | cut -d= -f2)
+  CADDY=$(readlink -f "/proc/$pid/exe")
+  CADDYFILE=$(tr '\0' ' ' <"/proc/$pid/cmdline" | grep -oP -- '--config[ =]\K\S+' || true)
+  CADDYFILE=${CADDYFILE:-/etc/caddy/Caddyfile}
+  site="http://$DOMAIN"; [ "${HTTPS:-0}" = 1 ] && site="$DOMAIN" # sem http:// o Caddy emite o certificado HTTPS sozinho
+  block="$site {
+	reverse_proxy 127.0.0.1:$PORT {
+		header_up X-Forwarded-For {remote_host}
+	}
+}"
+  if [ ! -f "$CADDYFILE" ] || [[ "$CADDYFILE" == *.json ]]; then
+    warn "Não achei um Caddyfile para editar ($CADDYFILE). Adicione este bloco na configuração do Caddy e recarregue:"
+    echo "$block"; exit 1
+  fi
+  SNIPPET=$(dirname "$CADDYFILE")/$APP.caddy
+  echo "$block" >"$SNIPPET"
+  cp -a "$CADDYFILE" "$CADDYFILE.bak-$APP"
+  grep -qxF "import $SNIPPET" "$CADDYFILE" || printf '\nimport %s\n' "$SNIPPET" >>"$CADDYFILE"
+  if ! out=$("$CADDY" validate --config "$CADDYFILE" --adapter caddyfile 2>&1); then
+    cp -a "$CADDYFILE.bak-$APP" "$CADDYFILE"  # nunca deixar os outros sites com config quebrada
+    echo "$out" | tail -5
+    warn "O Caddy recusou a configuração; o Caddyfile foi restaurado. Bloco que deve ser adicionado:"; echo "$block"; exit 1
+  fi
+  systemctl reload caddy 2>/dev/null || "$CADDY" reload --config "$CADDYFILE" --adapter caddyfile
+  echo "Site adicionado via: import $SNIPPET (em $CADDYFILE; backup em $CADDYFILE.bak-$APP)"
+  # nginx de uma instalação anterior: inativo, mas habilitado no boot, disputaria a porta 80 com o Caddy
+  rm -f /etc/nginx/sites-enabled/$APP /etc/nginx/sites-available/$APP
+  if ! systemctl is-active -q nginx 2>/dev/null && systemctl is-enabled -q nginx 2>/dev/null; then
+    systemctl disable -q nginx
+  fi
+else
 log "nginx para $DOMAIN"
 LISTEN6="listen [::]:80;"
 if [ ! -e /proc/net/if_inet6 ]; then # container sem IPv6: o nginx não sobe com "listen [::]"
@@ -150,12 +186,13 @@ if [ "${HTTPS:-0}" = 1 ]; then
   apt-get install -y -qq certbot python3-certbot-nginx >/dev/null
   certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos -m "$EMAIL" --redirect
 fi
+fi
 
 log "Verificando"
 for _ in $(seq 1 15); do curl -fsS -o /dev/null "http://127.0.0.1:$PORT/" && break; sleep 1; done
 curl -fsS -o /dev/null "http://127.0.0.1:$PORT/" || { warn "O serviço não respondeu. Veja: journalctl -u $APP -n 50"; exit 1; }
-curl -fsS -o /dev/null -H "Host: $DOMAIN" http://127.0.0.1/ || { warn "nginx não respondeu"; exit 1; }
-echo "Serviço e nginx OK."
+curl -fsS -o /dev/null -H "Host: $DOMAIN" http://127.0.0.1/ || { warn "$PROXY não respondeu para $DOMAIN"; exit 1; }
+echo "Serviço e $PROXY OK."
 resolved=$(getent ahostsv4 "$DOMAIN" | awk 'NR==1{print $1}' || true)
 [ "$resolved" = "$SERVER_IP" ] || warn "DNS: $DOMAIN aponta para '${resolved:-nada}', esperado $SERVER_IP. Crie/ajuste o registro A."
 

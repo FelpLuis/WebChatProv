@@ -33,12 +33,15 @@ apt update && apt install -y curl
 bash <(curl -fsSL https://raw.githubusercontent.com/FelpLuis/WebChatProv/refs/heads/claude/lucid-hopper-2i16e6/deploy/install.sh)
 ```
 
-O script instala Node 22 e nginx, cria o serviço `updown-webchat` (systemd, usuário sem privilégios,
-porta 3000 só em 127.0.0.1) e publica `http://converse.updown.com.br/`. Ele pergunta os tokens do Opa
+O script instala o Node (aceita 20+), cria o serviço `updown-webchat` (systemd, usuário sem privilégios,
+porta 38090 só em 127.0.0.1) e publica `http://converse.updown.com.br/`. Se o **Caddy** já ocupa a porta 80,
+o site é acrescentado nele (`import /etc/caddy/updown-webchat.caddy`, validado antes do reload, com backup);
+senão, instala e configura o nginx. Ele pergunta os tokens do Opa
 uma única vez e os guarda em `/etc/updown-webchat.env` (permissão 600).
 
-- Com HTTPS (recomendado; DNS e porta 80 precisam estar abertos):
-  `HTTPS=1 EMAIL=voce@updown.com.br bash /opt/updown-webchat/deploy/install.sh`
+- Com HTTPS (recomendado; DNS e portas 80/443 abertos): `HTTPS=1 bash /opt/updown-webchat/deploy/install.sh`
+  (com nginx, informe também `EMAIL=voce@updown.com.br`; o Caddy emite o certificado sozinho)
+- Outra porta interna: `PORT=38091 bash /opt/updown-webchat/deploy/install.sh` (fica gravada para as próximas atualizações)
 - Atualizar: `bash /opt/updown-webchat/deploy/install.sh`
 - Logs: `journalctl -u updown-webchat -f`
 - Mudar tokens/URL: `nano /etc/updown-webchat.env && systemctl restart updown-webchat`
