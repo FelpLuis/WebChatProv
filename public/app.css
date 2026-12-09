@@ -1,0 +1,209 @@
+/* Paleta updown */
+:root {
+  --cyan: #00bff2;
+  --navy: #1b0688;
+  --blue: #2100cf;
+  --lilac: #c16ffd;
+  --purple: #9b00ff;
+  --deep: #01017a;
+  --wall: #ecebf4;
+  --out: #d7f3fc;   /* balão enviado (equivalente ao verde do WhatsApp) */
+  --in: #ffffff;
+  --ink: #111b21;
+  --muted: #667781;
+  --tick: #00a8d6;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  color: var(--ink);
+  background: var(--wall);
+  -webkit-text-size-adjust: 100%;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+  max-width: 100%;
+  margin: 0 auto;
+  background-color: var(--wall);
+  /* papel de parede com as setas do símbolo updown */
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' fill='none' stroke='%231b0688' stroke-opacity='.07' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M14 14l8 6 8-6v14l-8 6-8-6z'/%3E%3Cpath d='M74 74l8-6 8 6v14l-8-6-8 6z'/%3E%3Cpath d='M78 22c0-10 6-14 12-14s12 4 12 14'/%3E%3Cpath d='M18 74c0 10 6 14 12 14s12-4 12-14'/%3E%3C/svg%3E");
+}
+
+/* Cabeçalho */
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  padding-top: max(8px, env(safe-area-inset-top));
+  background: var(--navy);
+  color: #fff;
+  flex: none;
+  box-shadow: 0 1px 3px rgba(0,0,0,.2);
+  z-index: 1;
+}
+.avatar { width: 40px; height: 40px; border-radius: 50%; flex: none; box-shadow: 0 0 0 2px rgba(0,191,242,.55); }
+.who { flex: 1; min-width: 0; }
+.who h1 { margin: 0; font-size: 16px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.who p { margin: 0; font-size: 13px; opacity: .85; }
+.brand { height: 26px; width: auto; opacity: .95; }
+@media (max-width: 340px) { .brand { display: none; } }
+
+/* Área de mensagens */
+.chat {
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 4% 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.chip {
+  align-self: center;
+  max-width: 90%;
+  margin: 8px 0;
+  padding: 5px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  text-align: center;
+  box-shadow: 0 1px .5px rgba(11,20,26,.13);
+}
+.chip.day { background: #fff; color: var(--muted); text-transform: uppercase; font-size: 12px; }
+.chip.notice { background: #f3ecff; color: #4b3a6e; }
+.chip.system { background: #fff6d6; color: #54656f; }
+
+/* Balões */
+.msg {
+  position: relative;
+  max-width: min(85%, 520px);
+  padding: 6px 8px 8px 9px;
+  border-radius: 8px;
+  box-shadow: 0 1px .5px rgba(11,20,26,.13);
+  word-wrap: break-word;
+  overflow-wrap: anywhere;
+  animation: pop .15s ease-out;
+}
+.msg p { margin: 0; white-space: pre-wrap; }
+.msg.in { align-self: flex-start; background: var(--in); }
+.msg.out { align-self: flex-end; background: var(--out); }
+.msg.in + .msg.out, .msg.out + .msg.in, .chip + .msg { margin-top: 8px; }
+
+/* "rabinho" só no primeiro balão da sequência */
+.msg.in:not(.msg.in + .msg.in) { border-top-left-radius: 0; }
+.msg.out:not(.msg.out + .msg.out) { border-top-right-radius: 0; }
+.msg.in:not(.msg.in + .msg.in)::before,
+.msg.out:not(.msg.out + .msg.out)::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  width: 8px;
+  height: 13px;
+}
+.msg.in:not(.msg.in + .msg.in)::before { left: -8px; background: var(--in); clip-path: polygon(0 0, 100% 0, 100% 100%); }
+.msg.out:not(.msg.out + .msg.out)::before { right: -8px; background: var(--out); clip-path: polygon(0 0, 100% 0, 0 100%); }
+
+.meta {
+  float: right;
+  margin: 4px -2px -5px 10px;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 15px;
+  white-space: nowrap;
+}
+.tick { display: inline-block; margin-left: 3px; vertical-align: -1px; }
+.msg.sent .tick { color: var(--tick); }
+.msg.failed { cursor: pointer; }
+.msg.failed .meta { color: #d1344b; }
+
+@keyframes pop { from { transform: scale(.96); opacity: 0; } }
+
+/* Formulário inicial dentro do chat */
+.card { width: min(85%, 360px); display: grid; gap: 10px; padding: 12px; }
+.card label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.card input {
+  font: inherit;
+  font-size: 16px; /* evita zoom no iOS */
+  padding: 10px 12px;
+  border: 1px solid #d1d7db;
+  border-radius: 8px;
+  color: var(--ink);
+  outline: none;
+}
+.card input:focus { border-color: var(--blue); box-shadow: 0 0 0 2px rgba(33,0,207,.15); }
+.card button, .closed button {
+  font: inherit;
+  font-weight: 600;
+  padding: 11px;
+  border: 0;
+  border-radius: 24px;
+  color: #fff;
+  background: var(--blue);
+  cursor: pointer;
+}
+.card button:disabled { opacity: .6; cursor: wait; }
+.error { margin: 0; color: #d1344b; font-size: 13px; min-height: 0; }
+.error:empty { display: none; }
+
+/* Barra de digitação */
+.composer, .closed {
+  flex: none;
+  padding: 6px 6px;
+  padding-bottom: max(6px, env(safe-area-inset-bottom));
+}
+.bar { display: flex; align-items: flex-end; gap: 6px; }
+.bar textarea {
+  flex: 1;
+  font: inherit;
+  font-size: 16px;
+  line-height: 22px;
+  max-height: 132px;
+  padding: 11px 16px;
+  border: 0;
+  border-radius: 24px;
+  resize: none;
+  outline: none;
+  background: #fff;
+  box-shadow: 0 1px .5px rgba(11,20,26,.13);
+}
+.send {
+  flex: none;
+  width: 48px;
+  height: 48px;
+  border: 0;
+  border-radius: 50%;
+  color: #fff;
+  background: var(--blue);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  padding-left: 4px;
+}
+.send:active { transform: scale(.94); }
+
+.closed { text-align: center; background: #fff; box-shadow: 0 -1px 2px rgba(0,0,0,.06); }
+.closed p { margin: 6px 0 8px; color: var(--muted); font-size: 14px; }
+.closed button { width: min(100%, 320px); margin-bottom: 4px; }
+
+[hidden] { display: none !important; }
+
+/* Desktop: vira um "celular" centralizado, como o WhatsApp Web encolhido */
+@media (min-width: 700px) {
+  body { background: linear-gradient(var(--navy) 0 130px, #dcdcea 130px); }
+  .app {
+    max-width: 480px;
+    height: calc(100dvh - 40px);
+    margin-top: 20px;
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 10px 40px rgba(1,1,122,.25);
+  }
+}
