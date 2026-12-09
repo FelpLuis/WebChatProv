@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#1b0688">
+  <title>Atendimento updown internet</title>
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <img class="avatar" src="/assets/avatar.png" alt="" width="40" height="40">
+      <div class="who">
+        <h1>updown internet</h1>
+        <p id="status" aria-live="polite">online</p>
+      </div>
+      <img class="brand" src="/assets/logo-white.png" alt="updown internet" height="26">
+    </header>
+
+    <main id="chat" class="chat" aria-live="polite" aria-label="Mensagens">
+      <div class="chip day">Hoje</div>
+      <div class="chip notice">
+        🔒 Este é o canal oficial de atendimento da updown internet. Suas mensagens são respondidas por nossa equipe.
+      </div>
+      <div class="msg in">
+        <p>Olá! 👋 Bem-vindo(a) ao atendimento da <b>updown internet</b>.<br>Para começarmos, informe seu nome e telefone.</p>
+      </div>
+
+      <form id="start" class="msg in card" novalidate>
+        <label>Nome
+          <input id="nome" name="nome" autocomplete="name" required maxlength="80" placeholder="Seu nome completo">
+        </label>
+        <label>Telefone (WhatsApp)
+          <input id="telefone" name="telefone" type="tel" inputmode="numeric" autocomplete="tel-national" required placeholder="(00) 00000-0000">
+        </label>
+        <p id="startError" class="error" role="alert"></p>
+        <button type="submit">Iniciar conversa</button>
+      </form>
+    </main>
+
+    <footer id="composer" class="composer" hidden>
+      <form id="sendForm" class="bar">
+        <textarea id="text" rows="1" maxlength="2000" placeholder="Mensagem" aria-label="Mensagem" enterkeyhint="send"></textarea>
+        <button class="send" type="submit" aria-label="Enviar">
+          <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path fill="currentColor" d="M1.1 21.8 23 12 1.1 2.2 1.1 9.8 16.7 12 1.1 14.2z"/></svg>
+        </button>
+      </form>
+    </footer>
+
+    <footer id="closed" class="closed" hidden>
+      <p>Este atendimento foi encerrado.</p>
+      <button id="restart" type="button">Iniciar nova conversa</button>
+    </footer>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

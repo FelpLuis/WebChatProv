@@ -1,0 +1,9 @@
+{
+  "name": "Atendimento updown internet",
+  "short_name": "updown",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ecebf4",
+  "theme_color": "#1b0688",
+  "icons": [{ "src": "/assets/icon-512.png", "sizes": "512x512", "type": "image/png" }]
+}
