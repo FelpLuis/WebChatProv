@@ -24,8 +24,24 @@ npm start              # http://localhost:3000
 npm test
 ```
 
-Para a URL configurada no Opa (`https://api.updown.com.br/integracoes/opa/mensagens/...`) funcionar,
-publique este servidor em `api.updown.com.br` (ou aponte um proxy reverso para ele) com HTTPS.
+## Deploy em produção (container LXC no Proxmox)
+
+Pelo console do container no Proxmox (Debian 12 ou Ubuntu 22.04+), como root:
+
+```bash
+apt update && apt install -y curl
+bash <(curl -fsSL https://raw.githubusercontent.com/FelpLuis/WebChatProv/refs/heads/claude/lucid-hopper-2i16e6/deploy/install.sh)
+```
+
+O script instala Node 22 e nginx, cria o serviço `updown-webchat` (systemd, usuário sem privilégios,
+porta 3000 só em 127.0.0.1) e publica `http://converse.updown.com.br/`. Ele pergunta os tokens do Opa
+uma única vez e os guarda em `/etc/updown-webchat.env` (permissão 600).
+
+- Com HTTPS (recomendado; DNS e porta 80 precisam estar abertos):
+  `HTTPS=1 EMAIL=voce@updown.com.br bash /opt/updown-webchat/deploy/install.sh`
+- Atualizar: `bash /opt/updown-webchat/deploy/install.sh`
+- Logs: `journalctl -u updown-webchat -f`
+- Mudar tokens/URL: `nano /etc/updown-webchat.env && systemctl restart updown-webchat`
 
 ## ⚠️ Validar com o Opa antes de produção
 
