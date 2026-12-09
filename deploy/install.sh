@@ -130,7 +130,7 @@ server {
     listen 80;
     $LISTEN6
     server_name $DOMAIN;
-    client_max_body_size 64k;
+    client_max_body_size 20m;
 
     location / {
         proxy_pass http://127.0.0.1:$PORT;

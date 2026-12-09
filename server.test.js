@@ -7,9 +7,15 @@ const { Server } = require('socket.io');
 
 // Opa falso que fala o protocolo do webchat oficial (namespace /webchat).
 function fakeOpa() {
-  const httpServer = http.createServer();
+  const uploads = [];
+  const httpServer = http.createServer((req, res) => {
+    if (req.url === '/services/webchat/upload' && req.headers.authorization === 'Bearer up-token') {
+      let n = 0; req.on('data', (c) => (n += c.length));
+      req.on('end', () => { uploads.push(n); res.end('{"success":true}'); });
+    } else { res.statusCode = 404; res.end(); }
+  });
   const ioServer = new Server(httpServer);
-  const state = { received: [], sockets: [], queries: [] };
+  const state = { received: [], sockets: [], queries: [], uploads, tokenReqs: [] };
   ioServer.of('/webchat').on('connection', (sock) => {
     const q = sock.handshake.query;
     state.queries.push(q);
@@ -20,6 +26,7 @@ function fakeOpa() {
       state.received.push(msg);
       sock.emit('Message', '', '', { _id: 'eco' + state.received.length, id_user: { nome: 'cliente' }, mensagem: msg.conteudo });
     });
+    sock.on('webchat:upload:request-token', (req, cb) => { state.tokenReqs.push(req); cb({ token: 'up-token' }); });
     sock.on('webchat:get-customer-service-messages-in-progress', (cb) => cb([{ _id: 'm1', mensagem: 'Olá, Maria!', id_atend: { nome: 'Lucas' } }]));
   });
   return { httpServer, ioServer, state };
@@ -49,42 +56,61 @@ test('conversa completa com o Opa via socket.io', async (t) => {
 
   assert.equal((await call('/api/sessions', { nome: 'A', telefone: '1' })).status, 400);
 
-  // 1) abre: /start com o nome e 1ª mensagem com nome e telefone
+  // 1) abre como o webchat oficial: um único /start com nome e telefone
   const start = await call('/api/sessions', { nome: 'Maria Silva', telefone: '(11) 98765-4321' });
   assert.equal(start.status, 201);
   assert.match(start.data.token, /^[0-9a-f]{64}$/);
   assert.equal(opa.state.queries[0].opa_token, 'c'.repeat(24));
-  await until(() => opa.state.received.length === 2);
-  assert.deepEqual(opa.state.received[0], { tipo: 'texto', conteudo: '/start', dadosLogin: { nomeUsuario: 'Maria Silva' } });
-  assert.equal(opa.state.received[1].conteudo, 'Nome: Maria Silva\nTelefone: (11) 98765-4321');
+  await until(() => opa.state.received.length === 1);
+  assert.deepEqual(opa.state.received[0], { tipo: 'texto', conteudo: '/start', dadosLogin: { nomeUsuario: 'Maria Silva - (11) 98765-4321' } });
   const auth = { Authorization: `Bearer ${start.data.token}` };
   assert.equal((await call('/api/messages', null, { Authorization: 'Bearer x' })).status, 401);
 
   // 2) cliente envia; atendente responde (com menu); ecos do cliente são ignorados
   assert.equal((await call('/api/messages', { text: 'Sem internet' }, auth)).status, 201);
-  await until(() => opa.state.received.length === 3);
+  await until(() => opa.state.received.length === 2);
   const sock = opa.state.sockets[0];
-  sock.emit('Message', '', '', { _id: 'm2', mensagem: 'Pode reiniciar o roteador?', id_atend: { nome: 'Lucas' } });
+  sock.emit('Message', '', '', { _id: 'm2', data: 't2', mensagem: 'Pode reiniciar o roteador?', id_atend: { nome: 'Lucas' } });
   sock.emit('Message', '', '', { _id: 'm3', tipo: 'menuInterativo', mensagem: { titulo: 'Resolveu?', opcoes: [{ id: 1, texto: 'Sim' }, { id: 2, texto: 'Não' }] } });
-  sock.emit('Message', '', '', { _id: 'm2', mensagem: 'Pode reiniciar o roteador?' }); // repetida
-  await until(async () => (await call('/api/messages?after=0', null, auth)).data.messages.length === 4);
+  sock.emit('Message', '', '', { _id: 'm2', mensagem: 'Pode reiniciar o roteador?' }); // repetida (mesmo id)
+  sock.emit('Message', '', '', { data: 't2', mensagem: 'Pode reiniciar o roteador?' }); // repetida (sem id, mesmo conteúdo+data)
+  sock.emit('Message', '', '', { _id: 'm4', objeto: { _id: 'f1', signature: 'sig', nome: 'boleto.pdf', tipo: 'application/pdf', size: 10 } });
+  await until(async () => (await call('/api/messages?after=0', null, auth)).data.messages.length === 5);
   const msgs = (await call('/api/messages?after=0', null, auth)).data.messages;
   assert.deepEqual(msgs.map((m) => [m.from, m.text]), [
-    ['client', 'Nome: Maria Silva\nTelefone: (11) 98765-4321'], ['client', 'Sem internet'],
-    ['agent', 'Pode reiniciar o roteador?'], ['agent', 'Resolveu?'],
+    ['system', 'Conversa iniciada por Maria Silva · (11) 98765-4321'], ['client', 'Sem internet'],
+    ['agent', 'Pode reiniciar o roteador?'], ['agent', 'Resolveu?'], ['agent', ''],
   ]);
   assert.deepEqual(msgs[3].options, [{ id: '1', text: 'Sim' }, { id: '2', text: 'Não' }]);
+  assert.equal(msgs[4].attachment.url, `${app.cfg.opaUrl}/atendente/services/download/file/f1?signature=sig`);
+  assert.equal(msgs[1].opaId, 'eco2'); // eco do Opa guarda o id da mensagem do cliente
+
+  // resposta citando a mensagem do atendente
+  await call('/api/messages', { text: 'Já reiniciei', quoted: 'm2' }, auth);
+  await until(() => opa.state.received.length === 3);
+  assert.equal(opa.state.received[2].quotedMessageId, 'm2');
+  // localização
+  await call('/api/messages', { location: { latitude: -23.9, longitude: -46.3 } }, auth);
+  await until(() => opa.state.received.length === 4);
+  assert.deepEqual(opa.state.received[3], { tipo: 'localizacao', conteudo: { latitude: -23.9, longitude: -46.3, fullAddress: '' } });
+  // arquivo/áudio: token pelo socket + upload HTTP
+  const up = await fetch(`${base}/api/upload?name=foto.jpg&voice=1`, { method: 'POST', headers: { ...auth, 'Content-Type': 'image/jpeg' }, body: Buffer.alloc(1234) });
+  assert.equal(up.status, 201);
+  assert.equal(opa.state.tokenReqs[0].fileName, 'foto.jpg');
+  assert.equal(opa.state.tokenReqs[0].isVoiceRecording, true);
+  assert.ok(opa.state.uploads[0] > 1234);
 
   // 3) opção de menu: Opa recebe o id, cliente vê o texto
   const opt = await call('/api/messages', { text: '2', label: 'Não' }, auth);
   assert.equal(opt.data.message.text, 'Não');
   await until(() => opa.state.received.at(-1)?.conteudo === '2');
+  const afterMenu = (await call('/api/messages?after=0', null, auth)).data.messages.length;
 
   // 4) reconexão (ex.: servidor reiniciado) usa a sessão do Opa e recupera mensagens perdidas sem duplicar
   sock.conn.close(); // queda de conexão: o cliente reconecta sozinho
   await until(() => opa.state.queries.length === 2);
   assert.equal(opa.state.queries[1].opa_session, 'a'.repeat(64));
-  await until(async () => (await call('/api/messages?after=4', null, auth)).data.messages.some((m) => m.text === 'Olá, Maria!'));
+  await until(async () => (await call(`/api/messages?after=${afterMenu}`, null, auth)).data.messages.some((m) => m.text === 'Olá, Maria!'));
 
   // 5) encerramento pelo atendente
   opa.state.sockets[1].emit('customer-service-status', { status: 'finished' });
@@ -94,7 +120,8 @@ test('conversa completa com o Opa via socket.io', async (t) => {
 
 test('fromOpa: anexos e textos', () => {
   const { fromOpa } = require('./server');
-  assert.equal(fromOpa({ objeto: { _id: 'x', nome: 'boleto.pdf' } }).text, '📎 boleto.pdf');
+  assert.equal(fromOpa({ objeto: { _id: 'x', signature: 's', nome: 'boleto.pdf', descricao: 'segue' } }).text, 'segue');
+  assert.deepEqual(fromOpa({ tipo: 'localizacao', mensagem: { latitude: 1, longitude: 2 } }).location, { latitude: 1, longitude: 2, address: '' });
   assert.equal(fromOpa({ mensagem: 'oi' }).text, 'oi');
   assert.equal(fromOpa({}).text, '');
 });

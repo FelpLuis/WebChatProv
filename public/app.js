@@ -2,18 +2,29 @@
   const KEY = 'updown_webchat';
   const $ = (id) => document.getElementById(id);
   const chat = $('chat'), startForm = $('start'), composer = $('composer'), closedBar = $('closed');
-  const textEl = $('text'), statusEl = $('status');
+  const textEl = $('text'), statusEl = $('status'), sendBtn = $('sendBtn');
 
   let state = JSON.parse(localStorage.getItem(KEY) || 'null'); // { token, lastSeq }
   const shown = new Set(); // seq já desenhados
-  let pollTimer, polling = false;
+  let pollTimer, polling = false, lastDay = '', replyTo = null;
 
   const persist = () => localStorage.setItem(KEY, JSON.stringify(state));
+  // crypto.randomUUID só existe em HTTPS; este id serve para casar o balão pendente com a resposta do servidor
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
   const time = (iso) => new Date(iso).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
   const scrollDown = () => { chat.scrollTop = chat.scrollHeight; };
+  const isOpen = () => !composer.hidden;
+
+  function toast(msg) {
+    const t = $('toast');
+    t.textContent = msg; t.hidden = false;
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => { t.hidden = true; }, 3500);
+  }
 
   const TICK_SENT = '<svg class="tick" viewBox="0 0 16 11" width="16" height="11"><path fill="currentColor" d="M11.1.6 10.4 0 4.6 7.3 1.6 4.5.9 5.2l3.8 3.6zM15.1.6 14.4 0 8.6 7.3l-.9-.8-.7.7 1.7 1.6z"/></svg>';
   const TICK_WAIT = '<svg class="tick" viewBox="0 0 16 15" width="14" height="13"><path fill="currentColor" d="M8 1a6.5 6.5 0 1 0 0 13A6.5 6.5 0 0 0 8 1zm0 1.3a5.2 5.2 0 1 1 0 10.4A5.2 5.2 0 0 1 8 2.3zM7.4 4v4.2l3.4 2 .6-1-2.8-1.6V4z"/></svg>';
+  const REPLY_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z"/></svg>';
 
   async function api(path, opts = {}) {
     const res = await fetch(path, {
@@ -21,6 +32,7 @@
       headers: {
         'Content-Type': 'application/json',
         ...(state?.token ? { Authorization: `Bearer ${state.token}` } : {}),
+        ...opts.headers,
       },
     });
     const data = await res.json().catch(() => ({}));
@@ -28,7 +40,75 @@
     return data;
   }
 
-  function bubble(m, extraClass = '') {
+  // ---------- formatação estilo WhatsApp (texto sempre escapado antes) ----------
+  const esc = (t) => t.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  function fmt(t) {
+    const wrap = (mark, tag) => (h) => h.replace(new RegExp(`(^|[\\s(])\\${mark}(\\S(?:[^${mark}\\n]*\\S)?)\\${mark}(?=$|[\\s).,!?:;])`, 'g'), `$1<${tag}>$2</${tag}>`);
+    let h = esc(t).replace(/```([\s\S]+?)```/g, '<code>$1</code>');
+    h = wrap('*', 'b')(wrap('_', 'i')(wrap('~', 's')(h)));
+    return h.replace(/\bhttps?:\/\/[^\s<]+[^\s<.,!?;:)]/g, (u) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
+  }
+
+  const size = (n) => (n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' kB');
+  const ext = (name) => (name.split('.').pop() || '').slice(0, 4).toUpperCase();
+
+  function dayChip(iso) {
+    const d = new Date(iso), key = d.toDateString();
+    if (key === lastDay) return;
+    lastDay = key;
+    const y = new Date(); y.setDate(y.getDate() - 1);
+    const c = document.createElement('div');
+    c.className = 'chip day';
+    c.textContent = key === new Date().toDateString() ? 'Hoje' : key === y.toDateString() ? 'Ontem' : d.toLocaleDateString('pt-BR');
+    chat.append(c);
+  }
+
+  function mediaEl(a, local) {
+    const url = local || a.url;
+    const box = document.createElement('div');
+    if (url && a.mime?.startsWith('image/')) {
+      box.className = 'media-img';
+      const img = document.createElement('img');
+      img.src = url; img.alt = a.name; img.loading = 'lazy';
+      img.onload = () => { if (chat.scrollHeight - chat.scrollTop - chat.clientHeight < 400) scrollDown(); };
+      if (a.url) { const l = document.createElement('a'); l.href = a.url; l.target = '_blank'; l.rel = 'noopener'; l.append(img); box.append(l); }
+      else box.append(img);
+    } else if (url && a.mime?.startsWith('video/')) {
+      box.className = 'media-img';
+      const v = document.createElement('video');
+      v.src = url; v.controls = true; v.preload = 'metadata'; v.playsInline = true;
+      box.append(v);
+    } else if (url && a.mime?.startsWith('audio/')) {
+      box.className = 'media-audio';
+      const au = document.createElement('audio');
+      au.src = url; au.controls = true; au.preload = 'metadata';
+      box.append(au);
+    } else {
+      box.className = 'media-file';
+      const link = document.createElement(a.url ? 'a' : 'div');
+      if (a.url) { link.href = a.url; link.target = '_blank'; link.rel = 'noopener'; link.download = a.name; }
+      link.innerHTML = `<span class="ftype">${esc(ext(a.name) || 'ARQ')}</span><span class="fname"></span><span class="fsize">${a.size ? size(a.size) : ''}</span>`;
+      link.querySelector('.fname').textContent = a.voice ? '🎤 Mensagem de voz' : a.name;
+      box.append(link);
+    }
+    return box;
+  }
+
+  function quoteEl(q) {
+    const d = document.createElement('div');
+    d.className = 'quote';
+    d.innerHTML = '<b></b><span></span>';
+    d.querySelector('b').textContent = q.name;
+    d.querySelector('span').textContent = q.text;
+    d.onclick = () => {
+      const t = chat.querySelector(`[data-opa-id="${CSS.escape(q.opaId)}"]`);
+      if (t) { t.scrollIntoView({ behavior: 'smooth', block: 'center' }); t.classList.add('flash'); setTimeout(() => t.classList.remove('flash'), 1200); }
+    };
+    return d;
+  }
+
+  function bubble(m, extraClass = '', local) {
+    if (m.at) dayChip(m.at);
     if (m.from === 'system') {
       const c = document.createElement('div');
       c.className = 'chip system';
@@ -38,19 +118,32 @@
     }
     const el = document.createElement('div');
     el.className = `msg ${m.from === 'client' ? 'out' : 'in'} ${extraClass}`.trim();
-    if (m.name) {
+    if (m.opaId) el.dataset.opaId = m.opaId;
+    if (m.name && m.from !== 'client') {
       const n = document.createElement('div');
       n.className = 'name';
       n.textContent = m.name;
       el.append(n);
     }
+    if (m.quote) el.append(quoteEl(m.quote));
+    if (m.attachment) { el.classList.add('has-media'); el.append(mediaEl(m.attachment, local)); }
+    if (m.location) {
+      const { latitude, longitude, address } = m.location;
+      const a = document.createElement('a');
+      a.className = 'media-loc';
+      a.href = `https://www.google.com/maps?q=${latitude},${longitude}`;
+      a.target = '_blank'; a.rel = 'noopener';
+      a.innerHTML = '<span class="pin">📍</span><span><b>Localização</b><small></small></span>';
+      a.querySelector('small').textContent = address || `${latitude.toFixed(5)}, ${longitude.toFixed(5)}`;
+      el.append(a);
+    }
     const p = document.createElement('p');
-    p.textContent = m.text;
+    p.innerHTML = m.text ? fmt(m.text) : '';
     const meta = document.createElement('span');
     meta.className = 'meta';
     p.append(meta);
     el.append(p);
-    setMeta(el, m.at ? time(m.at) : time(new Date().toISOString()));
+    setMeta(el, time(m.at || new Date().toISOString()));
     // Menu do bot: botões como no WhatsApp; o Opa recebe o id da opção.
     if (m.options?.length) {
       const box = document.createElement('div');
@@ -59,22 +152,54 @@
         const b = document.createElement('button');
         b.type = 'button';
         b.textContent = o.text;
-        b.onclick = () => { if (closedBar.hidden) sendText(o.text, null, o.id); };
+        b.onclick = () => { if (isOpen()) sendText(o.text, null, o.id); };
         box.append(b);
       }
       el.append(box);
     }
+    if (m.opaId && m.from !== 'client') addReply(el, m);
     chat.append(el);
     return el;
   }
 
   function setMeta(el, label) {
-    const meta = el.querySelector('.meta');
+    const meta = el.querySelector(':scope > p > .meta');
     if (!el.classList.contains('out')) { meta.textContent = label; return; }
     const icon = el.classList.contains('pending') ? TICK_WAIT : el.classList.contains('failed') ? '' : TICK_SENT;
     meta.innerHTML = icon;
     meta.prepend(el.classList.contains('failed') ? 'Não enviada · toque para reenviar ' : label);
   }
+
+  // ---------- responder citando (seta no computador, arrastar para a direita no celular) ----------
+  function addReply(el, m) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'reply-btn'; b.setAttribute('aria-label', 'Responder');
+    b.innerHTML = REPLY_ICON;
+    b.onclick = (e) => { e.stopPropagation(); startReply(m); };
+    el.append(b);
+    let x0 = null, y0 = 0;
+    el.addEventListener('touchstart', (e) => { x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; }, { passive: true });
+    el.addEventListener('touchmove', (e) => {
+      if (x0 === null) return;
+      const dx = e.touches[0].clientX - x0;
+      if (Math.abs(e.touches[0].clientY - y0) > 30) { x0 = null; el.style.transform = ''; return; }
+      el.style.transform = `translateX(${Math.max(0, Math.min(dx, 70))}px)`;
+    }, { passive: true });
+    el.addEventListener('touchend', () => {
+      if (x0 !== null && parseFloat(el.style.transform.slice(11)) >= 60) startReply(m);
+      x0 = null; el.style.transform = '';
+    });
+  }
+  function startReply(m) {
+    if (!isOpen()) return;
+    replyTo = m.opaId;
+    $('replyName').textContent = m.name || 'updown internet';
+    $('replyText').textContent = m.text || (m.attachment ? '📎 ' + m.attachment.name : m.location ? '📍 Localização' : '');
+    $('replyBar').hidden = false;
+    textEl.focus();
+  }
+  function endReply() { replyTo = null; $('replyBar').hidden = true; }
+  $('replyClose').onclick = endReply;
 
   function render(messages) {
     const nearBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 120;
@@ -94,6 +219,7 @@
     el.classList.remove('pending', 'failed');
     el.classList.add('sent');
     el.removeAttribute('data-client-id');
+    el.onclick = null;
     setMeta(el, time(m.at));
   }
 
@@ -102,7 +228,7 @@
     statusEl.textContent = open ? 'online' : 'atendimento encerrado';
     composer.hidden = !open;
     closedBar.hidden = open;
-    if (!open) stopPolling();
+    if (!open) { stopPolling(); endReply(); stopRecording(false); }
   }
 
   // ---------- polling ----------
@@ -126,7 +252,7 @@
     tick();
   }
   function stopPolling() { clearTimeout(pollTimer); }
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && state?.token && closedBar.hidden && !startForm.isConnected) startPolling(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && state?.token && isOpen()) startPolling(); });
 
   // ---------- início ----------
   const telEl = $('telefone');
@@ -167,11 +293,12 @@
     scrollDown();
   }
 
-  // ---------- envio ----------
-  async function sendText(text, el, value) {
-    const clientId = el?.dataset.clientId || crypto.randomUUID();
+  // ---------- envio (texto, opção de menu, localização, arquivo) ----------
+  // send(): cria o balão pendente, chama o servidor e marca como enviado ou com falha (toque para reenviar).
+  async function send(local, request, el) {
+    const clientId = el?.dataset.clientId || uid();
     if (!el) {
-      el = bubble({ from: 'client', text }, 'pending');
+      el = bubble({ from: 'client', ...local }, 'pending', local.preview);
       el.dataset.clientId = clientId;
       scrollDown();
     } else {
@@ -179,23 +306,110 @@
       setMeta(el, '');
     }
     try {
-      const { message } = await api('/api/messages', { method: 'POST', body: JSON.stringify(value ? { text: value, label: text, clientId } : { text, clientId }) });
+      const { message } = await request(clientId);
       // se o polling chegou antes, ele já marcou este balão como enviado
       if (!shown.has(message.seq)) { shown.add(message.seq); markSent(el, message); }
     } catch (e) {
       el.classList.replace('pending', 'failed');
       setMeta(el, '');
-      el.onclick = () => { el.onclick = null; sendText(text, el, value); };
-      if (e.status === 409) poll();
+      el.onclick = () => { el.onclick = null; send(local, request, el); };
+      if (e.status === 409) poll(); else toast(e.message);
     }
   }
+
+  function sendText(text, el, value) {
+    const quoted = replyTo; const quote = quoted && { name: $('replyName').textContent, text: $('replyText').textContent };
+    endReply();
+    return send({ text, quote }, (clientId) => api('/api/messages', {
+      method: 'POST',
+      body: JSON.stringify({ ...(value ? { text: value, label: text } : { text }), clientId, quoted }),
+    }), el);
+  }
+
+  function sendFile(file, voice = false) {
+    if (file.size > 16 * 1024 * 1024) return toast('Arquivo maior que 16 MB.');
+    const quoted = replyTo; endReply();
+    const attachment = { name: file.name, mime: file.type, size: file.size, voice };
+    const preview = /^(image|video|audio)\//.test(file.type) ? URL.createObjectURL(file) : undefined;
+    send({ text: '', attachment, preview }, (clientId) => {
+      const q = new URLSearchParams({ name: file.name, clientId, ...(voice && { voice: '1' }), ...(quoted && { quoted }) });
+      return api(`/api/upload?${q}`, { method: 'POST', body: file, headers: { 'Content-Type': file.type || 'application/octet-stream' } });
+    });
+  }
+
+  function sendLocation() {
+    if (!navigator.geolocation || !window.isSecureContext) return toast('Localização disponível apenas com HTTPS.');
+    toast('Obtendo sua localização…');
+    navigator.geolocation.getCurrentPosition((pos) => {
+      const location = { latitude: pos.coords.latitude, longitude: pos.coords.longitude };
+      const quoted = replyTo; endReply();
+      send({ text: '', location }, (clientId) => api('/api/messages', { method: 'POST', body: JSON.stringify({ location, clientId, quoted }) }));
+    }, (e) => toast(e.code === 1 ? 'Permissão de localização negada.' : 'Não foi possível obter a localização.'), { enableHighAccuracy: true, timeout: 15000 });
+  }
+
+  // ---------- anexos ----------
+  const menu = $('attachMenu');
+  const toggleMenu = (show = menu.hidden) => { menu.hidden = !show; $('attachBtn').setAttribute('aria-expanded', String(show)); };
+  $('attachBtn').onclick = () => toggleMenu();
+  $('cameraBtn').onclick = () => $('fileCam').click();
+  menu.addEventListener('click', (e) => {
+    const pick = e.target.closest('[data-pick]')?.dataset.pick;
+    if (!pick) return;
+    toggleMenu(false);
+    if (pick === 'loc') sendLocation();
+    else $({ doc: 'fileDoc', media: 'fileMedia', cam: 'fileCam' }[pick]).click();
+  });
+  document.addEventListener('click', (e) => { if (!menu.hidden && !e.target.closest('#attachMenu, #attachBtn')) toggleMenu(false); });
+  for (const id of ['fileDoc', 'fileMedia', 'fileCam']) {
+    $(id).addEventListener('change', (e) => { [...e.target.files].forEach((f) => sendFile(f)); e.target.value = ''; });
+  }
+
+  // ---------- áudio (microfone quando o campo está vazio, como no WhatsApp) ----------
+  const canRecord = !!(window.MediaRecorder && navigator.mediaDevices?.getUserMedia) && window.isSecureContext;
+  let rec = null, recChunks = [], recStart = 0, recTimer;
+  const syncSendBtn = () => {
+    const mic = !textEl.value.trim() && canRecord;
+    sendBtn.classList.toggle('mic', mic);
+    sendBtn.setAttribute('aria-label', mic ? 'Gravar áudio' : 'Enviar');
+  };
+
+  async function startRecording() {
+    if (!canRecord) return toast('Gravação de áudio disponível apenas com HTTPS.');
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { return toast('Permissão do microfone negada.'); }
+    const type = ['audio/ogg;codecs=opus', 'audio/webm;codecs=opus', 'audio/mp4'].find((t) => MediaRecorder.isTypeSupported(t)) || '';
+    rec = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
+    recChunks = [];
+    rec.ondataavailable = (e) => e.data.size && recChunks.push(e.data);
+    rec.start();
+    recStart = Date.now();
+    $('sendForm').hidden = true; $('recBar').hidden = false;
+    const tickRec = () => { const s = Math.floor((Date.now() - recStart) / 1000); $('recTime').textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+    tickRec(); recTimer = setInterval(tickRec, 500);
+  }
+  function stopRecording(keep) {
+    if (!rec) return;
+    const r = rec; rec = null;
+    clearInterval(recTimer);
+    $('recBar').hidden = true; $('sendForm').hidden = false;
+    r.onstop = () => {
+      r.stream.getTracks().forEach((t) => t.stop());
+      if (!keep || !recChunks.length) return;
+      const mime = (r.mimeType || 'audio/webm').split(';')[0];
+      const extn = { 'audio/ogg': 'ogg', 'audio/mp4': 'm4a' }[mime] || 'webm';
+      sendFile(new File(recChunks, `audio-${Date.now()}.${extn}`, { type: mime }), true);
+    };
+    r.stop();
+  }
+  $('recCancel').onclick = () => stopRecording(false);
+  $('recSend').onclick = () => stopRecording(true);
 
   $('sendForm').addEventListener('submit', (e) => {
     e.preventDefault();
     const text = textEl.value.trim();
-    if (!text) return;
+    if (!text) return canRecord ? startRecording() : undefined;
     textEl.value = '';
-    grow();
+    grow(); syncSendBtn();
     sendText(text);
     textEl.focus();
   });
@@ -203,10 +417,11 @@
   // Enter envia no computador; no celular quebra linha (igual ao WhatsApp).
   const touch = matchMedia('(pointer: coarse)').matches;
   textEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !touch) { e.preventDefault(); $('sendForm').requestSubmit(); }
+    if (e.key === 'Enter' && !e.shiftKey && !touch) { e.preventDefault(); if (textEl.value.trim()) $('sendForm').requestSubmit(); }
   });
   const grow = () => { textEl.style.height = 'auto'; textEl.style.height = textEl.scrollHeight + 'px'; };
-  textEl.addEventListener('input', grow);
+  textEl.addEventListener('input', () => { grow(); syncSendBtn(); });
+  syncSendBtn();
 
   // ---------- nova conversa ----------
   function reset() {

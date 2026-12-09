@@ -19,6 +19,7 @@ const cfg = {
 const PUBLIC = path.join(__dirname, 'public');
 const MAX_BODY = 16 * 1024;
 const MAX_TEXT = 2000;
+const MAX_FILE = 16 * 1024 * 1024;
 
 // ---------- armazenamento (arquivo JSON) ----------
 // shortcut: um arquivo JSON e um único processo; trocar por banco (Redis/Postgres) se rodar em mais de uma instância.
@@ -48,31 +49,65 @@ function addMessage(s, from, text, extra = {}) {
 // ---------- Opa (socket.io do webchat) ----------
 const live = new Map(); // token -> socket
 
-// Converte uma mensagem do Opa (formato do webchat oficial) em texto + opções de menu.
+const fileUrl = (o) => `${cfg.opaUrl}/atendente/services/download/file/${encodeURIComponent(o._id)}?signature=${encodeURIComponent(o.signature)}`;
+
+// Converte uma mensagem do Opa (formato do webchat oficial) para o formato do nosso chat.
 function fromOpa(raw) {
+  const out = { text: typeof raw.mensagem === 'string' ? raw.mensagem : '' };
   if (raw.tipo === 'menuInterativo') {
     const m = raw.menusInterativos ?? raw.mensagem;
     if (m && typeof m === 'object') {
-      return {
-        text: typeof m.titulo === 'string' ? m.titulo : '',
-        options: (Array.isArray(m.opcoes) ? m.opcoes : []).map((o) => ({ id: String(o.id), text: String(o.texto ?? o.id) })),
-      };
+      out.text = typeof m.titulo === 'string' ? m.titulo : '';
+      out.options = (Array.isArray(m.opcoes) ? m.opcoes : []).map((o) => ({ id: String(o.id), text: String(o.texto ?? o.id) }));
     }
   }
-  if (typeof raw.mensagem === 'string' && raw.mensagem) return { text: raw.mensagem };
-  if (raw.tipo === 'localizacao' && raw.mensagem?.fullAddress) return { text: `📍 ${raw.mensagem.fullAddress}` };
-  if (raw.objeto) return { text: `📎 ${raw.objeto.descricao || raw.objeto.nome || 'Arquivo'}` };
-  return { text: '' };
+  if (raw.tipo === 'localizacao' && raw.mensagem && typeof raw.mensagem === 'object') {
+    const { latitude, longitude, fullAddress } = raw.mensagem;
+    if (Number.isFinite(latitude) && Number.isFinite(longitude)) {
+      out.text = '';
+      out.location = { latitude, longitude, address: typeof fullAddress === 'string' ? fullAddress : '' };
+    }
+  }
+  const o = raw.objeto;
+  if (o?._id && o.signature) {
+    out.attachment = { url: fileUrl(o), name: o.nome || 'arquivo', mime: o.tipo || '', size: o.size || 0 };
+    if (!out.text && o.descricao) out.text = o.descricao;
+  }
+  if (raw.id_mensagem_citada) out.quotedOpaId = String(raw.id_mensagem_citada);
+  return out;
+}
+
+// Mesma mensagem pode chegar ao vivo e de novo na lista "em andamento": deduplica pelo id e pelo conteúdo+data.
+const keysOf = (raw) => [raw._id && 'id:' + raw._id, raw.data && 'c:' + raw.data + '|' + JSON.stringify(raw.mensagem ?? '') + '|' + (raw.objeto?._id || '')].filter(Boolean);
+
+function quoteOf(s, opaId) {
+  const q = opaId && s.messages.find((m) => m.opaId === opaId);
+  return q ? { opaId, name: q.from === 'client' ? 'Você' : q.name || 'updown internet', text: (q.text || (q.attachment ? '📎 ' + q.attachment.name : q.location ? '📍 Localização' : '')).slice(0, 140) } : undefined;
 }
 
 function onOpaMessage(s, raw) {
-  if (!raw || raw.id_user) return; // id_user = mensagem do próprio cliente (eco)
-  const id = raw._id ? String(raw._id) : '';
-  if (id && s.seen.includes(id)) return;
-  const { text, options } = fromOpa(raw);
-  if (!text && !options?.length) return;
-  if (id) s.seen.push(id);
-  addMessage(s, 'agent', text, { ...(options?.length && { options }), ...(raw.id_atend?.nome && { name: raw.id_atend.nome }) });
+  if (!raw) return;
+  const keys = keysOf(raw);
+  if (keys.some((k) => s.seen.includes(k))) return;
+  s.seen.push(...keys);
+  const m = fromOpa(raw);
+  console.log('[opa] msg', s.id, raw._id || '-', raw.tipo || '-', raw.id_user ? 'cliente' : 'atendente', m.attachment ? 'anexo' : '');
+  if (raw.id_user) {
+    // Eco do que o cliente enviou: só usamos para guardar o id do Opa (respostas citando) e o link do anexo.
+    const mine = [...s.messages].reverse().find((x) => x.from === 'client' && !x.opaId &&
+      (m.attachment ? x.attachment && x.attachment.name === m.attachment.name : x.sentText === raw.mensagem || x.text === raw.mensagem));
+    if (mine) { mine.opaId = raw._id ? String(raw._id) : undefined; if (m.attachment) mine.attachment = m.attachment; save(); }
+    return;
+  }
+  if (!m.text && !m.options?.length && !m.attachment && !m.location) return;
+  addMessage(s, 'agent', m.text, {
+    ...(raw._id && { opaId: String(raw._id) }),
+    ...(m.options?.length && { options: m.options }),
+    ...(m.attachment && { attachment: m.attachment }),
+    ...(m.location && { location: m.location }),
+    ...(quoteOf(s, m.quotedOpaId) && { quote: quoteOf(s, m.quotedOpaId) }),
+    ...(raw.id_atend?.nome && { name: raw.id_atend.nome }),
+  });
 }
 
 function closeConversation(token, s) {
@@ -87,7 +122,8 @@ function connectOpa(token, s) {
   s.seen ||= [];
   const query = { opa_tipo: 'page', opa_token: s.opaChannel || cfg.opaChannel };
   if (s.opaSession) query.opa_session = s.opaSession;
-  const sock = io(`${cfg.opaUrl}/webchat`, { query, transports: ['websocket', 'polling'], ...cfg.socketOptions });
+  // forceNew: uma conexão (e uma sessão do Opa) por conversa, nunca compartilhada
+  const sock = io(`${cfg.opaUrl}/webchat`, { query, forceNew: true, transports: ['websocket', 'polling'], ...cfg.socketOptions });
   live.set(token, sock);
 
   // O Opa devolve a sessão (64 hex) que identifica esta conversa nas reconexões.
@@ -113,11 +149,10 @@ function connectOpa(token, s) {
   return sock;
 }
 
-const sendToOpa = (sock, conteudo, dadosLogin) =>
-  sock.emit('mensagem', '', '', { tipo: 'texto', conteudo, ...(dadosLogin && { dadosLogin }) });
+const emitToOpa = (sock, payload) => sock.emit('mensagem', '', '', payload);
 
-// Abre o atendimento: espera o status inicial do Opa, envia /start com o nome e a 1ª mensagem com nome e telefone.
-function openConversation(token, s) {
+// Abre o atendimento como o webchat oficial: um único /start com o nome (aqui já com o telefone).
+function openConversation(token, s, nomeUsuario) {
   return new Promise((resolve, reject) => {
     const sock = connectOpa(token, s);
     let settled = false;
@@ -132,10 +167,29 @@ function openConversation(token, s) {
       if (st?.login?.allowed === false) return fail('o canal exige login');
       if (settled) return;
       settled = true; clearTimeout(timer);
-      sendToOpa(sock, '/start', { nomeUsuario: s.nome });
-      sendToOpa(sock, s.messages[0].text);
+      emitToOpa(sock, { tipo: 'texto', conteudo: '/start', dadosLogin: { nomeUsuario } });
       resolve();
     });
+  });
+}
+
+// Envia um arquivo como o webchat oficial: pede um token pelo socket e faz o upload por HTTP.
+function uploadToOpa(sock, { buf, name, mime, voice, quotedOpaId }) {
+  return new Promise((resolve, reject) => {
+    sock.timeout(10000).emit('webchat:upload:request-token',
+      { fileName: name, size: buf.length, mimeType: mime, isVoiceRecording: voice, description: '', quotedMessageId: quotedOpaId },
+      async (err, resp) => {
+        if (err || !resp?.token) return reject(new Error('Opa não liberou o envio do arquivo'));
+        try {
+          const form = new FormData();
+          form.append('file', new Blob([buf], { type: mime }), name);
+          const r = await fetch(`${cfg.opaUrl}/services/webchat/upload`, {
+            method: 'POST', headers: { Authorization: `Bearer ${resp.token}` }, body: form, signal: AbortSignal.timeout(60000),
+          });
+          const data = await r.json().catch(() => ({}));
+          data?.success ? resolve() : reject(new Error(`upload recusado (${r.status})`));
+        } catch (e) { reject(e); }
+      });
   });
 }
 
@@ -180,7 +234,21 @@ function auth(req) {
 }
 
 const publicView = (s) => ({ id: s.id, nome: s.nome, status: s.status, createdAt: s.createdAt });
-const publicMsg = ({ seq, from, text, at, clientId, options, name }) => ({ seq, from, text, at, clientId, options, name });
+const publicMsg = ({ seq, from, text, at, clientId, options, name, opaId, attachment, location, quote }) =>
+  ({ seq, from, text, at, clientId, options, name, opaId, attachment, location, quote });
+
+function readRaw(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(Object.assign(new Error('Arquivo maior que 16 MB'), { code: 413 })); req.destroy(); }
+      else chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -202,7 +270,7 @@ async function route(req, res) {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
 
-  // Nova conversa: a 1ª mensagem ao Opa leva nome e telefone.
+  // Nova conversa: o /start ao Opa leva nome e telefone.
   if (req.method === 'POST' && p === '/api/sessions') {
     if (limited('s:' + ip(req), 5, 60 * 60 * 1000)) return send(res, 429, { error: 'Muitas conversas iniciadas. Tente mais tarde.' });
     const body = await readJson(req);
@@ -215,8 +283,8 @@ async function route(req, res) {
     const now = new Date().toISOString();
     const s = { id: crypto.randomUUID(), nome, telefone, status: 'open', createdAt: now, updatedAt: now, messages: [], seen: [] };
     const fone = telefone.replace(/^(\d\d)(\d{4,5})(\d{4})$/, '($1) $2-$3');
-    addMessage(s, 'client', `Nome: ${nome}\nTelefone: ${fone}`);
-    try { await openConversation(token, s); } catch (e) {
+    addMessage(s, 'system', `Conversa iniciada por ${nome} · ${fone}`);
+    try { await openConversation(token, s, `${nome} - ${fone}`); } catch (e) {
       console.error('[opa] falha ao abrir conversa:', e.message);
       return send(res, 502, { error: 'Não foi possível conectar ao atendimento. Tente novamente.' });
     }
@@ -237,16 +305,53 @@ async function route(req, res) {
       if (s.status !== 'open') return send(res, 409, { error: 'Este atendimento foi encerrado.' });
       if (limited('m:' + s.id, 30, 60 * 1000)) return send(res, 429, { error: 'Calma! Muitas mensagens em pouco tempo.' });
       const body = await readJson(req);
+      const sock = live.get(token);
+      if (!sock?.connected) return send(res, 503, { error: 'Reconectando ao atendimento. Tente novamente.' });
+      const clientId = String(body.clientId || '').slice(0, 64);
+      const quote = quoteOf(s, String(body.quoted || ''));
+      const quotedMessageId = quote?.opaId;
+
+      if (body.location) {
+        const latitude = Number(body.location.latitude), longitude = Number(body.location.longitude);
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return send(res, 400, { error: 'Localização inválida.' });
+        emitToOpa(sock, { tipo: 'localizacao', conteudo: { latitude, longitude, fullAddress: '' }, quotedMessageId });
+        const m = addMessage(s, 'client', '', { clientId, location: { latitude, longitude, address: '' }, ...(quote && { quote }) });
+        return send(res, 201, { message: publicMsg(m) });
+      }
+
       const text = String(body.text || '').trim();
       if (!text || text.length > MAX_TEXT) return send(res, 400, { error: 'Mensagem vazia ou muito longa.' });
       // Opção de menu: o Opa espera o id da opção; o cliente vê o texto dela.
       const label = String(body.label || '').trim().slice(0, 200);
-      const sock = live.get(token);
-      if (!sock?.connected) return send(res, 503, { error: 'Reconectando ao atendimento. Tente novamente.' });
-      sendToOpa(sock, text);
-      const m = addMessage(s, 'client', label || text, { clientId: String(body.clientId || '').slice(0, 64) });
+      emitToOpa(sock, { tipo: 'texto', conteudo: text, quotedMessageId });
+      const m = addMessage(s, 'client', label || text, { clientId, sentText: text, ...(quote && { quote }) });
       return send(res, 201, { message: publicMsg(m) });
     }
+  }
+
+  // Arquivo ou áudio gravado: corpo bruto, nome e tipo nos parâmetros/cabeçalho.
+  if (req.method === 'POST' && p === '/api/upload') {
+    const [token, s] = auth(req);
+    if (!s) return send(res, 401, { error: 'Conversa não encontrada.' });
+    if (s.status !== 'open') return send(res, 409, { error: 'Este atendimento foi encerrado.' });
+    if (limited('u:' + s.id, 10, 60 * 1000)) return send(res, 429, { error: 'Muitos arquivos em pouco tempo.' });
+    const buf = await readRaw(req, MAX_FILE);
+    if (!buf.length) return send(res, 400, { error: 'Arquivo vazio.' });
+    const name = (url.searchParams.get('name') || 'arquivo').replace(/[\\/\r\n"]/g, '_').slice(0, 120);
+    const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].slice(0, 100);
+    const voice = url.searchParams.get('voice') === '1';
+    const quote = quoteOf(s, url.searchParams.get('quoted') || '');
+    const sock = live.get(token);
+    if (!sock?.connected) return send(res, 503, { error: 'Reconectando ao atendimento. Tente novamente.' });
+    try { await uploadToOpa(sock, { buf, name, mime, voice, quotedOpaId: quote?.opaId }); } catch (e) {
+      console.error('[opa] falha no upload:', e.message);
+      return send(res, 502, { error: 'Não foi possível enviar o arquivo.' });
+    }
+    const m = addMessage(s, 'client', '', {
+      clientId: String(url.searchParams.get('clientId') || '').slice(0, 64),
+      attachment: { name, mime, size: buf.length, voice }, ...(quote && { quote }),
+    });
+    return send(res, 201, { message: publicMsg(m) });
   }
 
   if (req.method === 'GET' || req.method === 'HEAD') return serveStatic(req, res);
