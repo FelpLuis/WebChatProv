@@ -212,14 +212,31 @@
 
   // ---------- notificação de mensagem do atendente ----------
   const baseTitle = document.title;
-  let unread = 0, audio = null, swReg = null;
-  if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js').then((r) => { swReg = r; }).catch(() => {});
-  // Áudio e permissão de notificação só podem ser liberados num gesto do usuário.
+  let unread = 0, audio = null, pushOn = false;
+  const canPush = window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && window.Notification;
+  const swReady = canPush ? navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready) : null;
+  swReady?.catch(() => {});
+  // Inscreve este navegador no Web Push da conversa: o aviso chega mesmo com a aba fechada.
+  async function subscribePush() {
+    if (!canPush || !state?.token || Notification.permission !== 'granted') return;
+    try {
+      const reg = await swReady;
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        const { key } = await api('/api/push/key');
+        const raw = atob(key.replace(/-/g, '+').replace(/_/g, '/'));
+        sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: Uint8Array.from(raw, (c) => c.charCodeAt(0)) });
+      }
+      await api('/api/push', { method: 'POST', body: JSON.stringify({ subscription: sub.toJSON() }) });
+      pushOn = true;
+    } catch (e) { console.warn('push indisponível:', e.message); }
+  }
+  // Áudio e permissão de notificação só podem ser liberados num gesto do usuário (clique/toque).
   function unlockAlerts() {
     try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch {}
-    if (window.Notification && Notification.permission === 'default' && window.isSecureContext) Notification.requestPermission().catch(() => {});
+    if (canPush && Notification.permission === 'default') Notification.requestPermission().then(subscribePush).catch(() => {});
   }
-  document.addEventListener('pointerdown', unlockAlerts, { once: true });
+  document.addEventListener('click', unlockAlerts);
   function beep() {
     if (!audio || audio.state !== 'running') return;
     const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
@@ -232,11 +249,11 @@
     if (!document.hidden && document.hasFocus()) return;
     navigator.vibrate?.([120, 60, 120]);
     document.title = `(${++unread}) Nova mensagem · ${baseTitle}`;
-    if (!window.Notification || Notification.permission !== 'granted') return;
+    if (pushOn || !window.Notification || Notification.permission !== 'granted') return; // com push o service worker já avisa
     const body = m.text?.replace(/<[^>]+>/g, '').trim() || (m.attachment ? '📎 ' + m.attachment.name : m.location ? '📍 Localização' : 'Nova mensagem');
     const opts = { body: body.slice(0, 140), icon: '/assets/icon-512.png', badge: '/assets/icon-512.png', tag: 'updown-webchat', renotify: true };
     const title = m.name || 'updown internet';
-    (swReg ? swReg.showNotification(title, opts) : Promise.resolve(new Notification(title, opts))).catch(() => {});
+    (swReady || Promise.reject()).then((r) => r.showNotification(title, opts)).catch(() => { try { new Notification(title, opts); } catch {} });
   }
   const clearUnread = () => { if (!document.hidden) { unread = 0; document.title = baseTitle; } };
   document.addEventListener('visibilitychange', clearUnread);
@@ -334,7 +351,7 @@
     startForm.remove();
     render(messages, true);
     setStatus(session);
-    if (session.status === 'open') { startPolling(); textEl.focus({ preventScroll: true }); }
+    if (session.status === 'open') { startPolling(); subscribePush(); textEl.focus({ preventScroll: true }); }
     scrollDown();
   }
 

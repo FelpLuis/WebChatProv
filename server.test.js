@@ -66,6 +66,14 @@ test('conversa completa com o Opa via socket.io', async (t) => {
   const auth = { Authorization: `Bearer ${start.data.token}` };
   assert.equal((await call('/api/messages', null, { Authorization: 'Bearer x' })).status, 401);
 
+  // Web Push: só aceita endpoints de serviços de push dos navegadores; cada mensagem do atendente gera um push
+  const pushes = []; app.cfg.pushSend = async (sub, payload) => { pushes.push([sub.endpoint, JSON.parse(payload)]); };
+  assert.match((await call('/api/push/key')).data.key, /^[A-Za-z0-9_-]{80,}$/);
+  const keys = { p256dh: 'BPk', auth: 'au' };
+  assert.equal((await call('/api/push', { subscription: { endpoint: 'https://evil.example/x', keys } }, auth)).status, 400);
+  assert.equal((await call('/api/push', { subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/abc', keys } }, { Authorization: 'Bearer x' })).status, 401);
+  assert.equal((await call('/api/push', { subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/abc', keys } }, auth)).status, 201);
+
   // 2) cliente envia; atendente responde (com menu); ecos do cliente são ignorados
   assert.equal((await call('/api/messages', { text: 'Sem internet' }, auth)).status, 201);
   await until(() => opa.state.received.length === 2);
@@ -77,6 +85,9 @@ test('conversa completa com o Opa via socket.io', async (t) => {
   sock.emit('Message', '', '', { _id: 'm4', objeto: { _id: 'f1', signature: 'sig', nome: 'boleto.pdf', tipo: 'application/pdf', size: 10 } });
   await until(async () => (await call('/api/messages?after=0', null, auth)).data.messages.length === 5);
   const msgs = (await call('/api/messages?after=0', null, auth)).data.messages;
+  await until(() => pushes.length === 3);
+  assert.deepEqual(pushes[0], ['https://fcm.googleapis.com/fcm/send/abc', { title: 'Lucas', body: 'Pode reiniciar o roteador?' }]);
+  assert.equal(pushes[2][1].body, '📎 boleto.pdf');
   assert.deepEqual(msgs.map((m) => [m.from, m.text]), [
     ['system', 'Conversa iniciada por Maria Silva · (11) 98765-4321'], ['client', 'Sem internet'],
     ['agent', 'Pode reiniciar o roteador?'], ['agent', 'Resolveu?'], ['agent', ''],
