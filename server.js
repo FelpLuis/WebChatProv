@@ -72,6 +72,7 @@ function fromOpa(raw) {
   if (o?._id && o.signature) {
     out.attachment = { url: fileUrl(o), name: o.nome || 'arquivo', mime: o.tipo || '', size: o.size || 0 };
     if (!out.text && o.descricao) out.text = o.descricao;
+    if (out.text.trim() === o.nome) out.text = ''; // o Opa repete o nome do arquivo como texto; o WhatsApp não mostra
   }
   if (raw.id_mensagem_citada) out.quotedOpaId = String(raw.id_mensagem_citada);
   return out;
