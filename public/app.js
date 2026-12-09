@@ -38,6 +38,12 @@
     }
     const el = document.createElement('div');
     el.className = `msg ${m.from === 'client' ? 'out' : 'in'} ${extraClass}`.trim();
+    if (m.name) {
+      const n = document.createElement('div');
+      n.className = 'name';
+      n.textContent = m.name;
+      el.append(n);
+    }
     const p = document.createElement('p');
     p.textContent = m.text;
     const meta = document.createElement('span');
@@ -45,6 +51,19 @@
     p.append(meta);
     el.append(p);
     setMeta(el, m.at ? time(m.at) : time(new Date().toISOString()));
+    // Menu do bot: botões como no WhatsApp; o Opa recebe o id da opção.
+    if (m.options?.length) {
+      const box = document.createElement('div');
+      box.className = 'options';
+      for (const o of m.options) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = o.text;
+        b.onclick = () => { if (closedBar.hidden) sendText(o.text, null, o.id); };
+        box.append(b);
+      }
+      el.append(box);
+    }
     chat.append(el);
     return el;
   }
@@ -149,7 +168,7 @@
   }
 
   // ---------- envio ----------
-  async function sendText(text, el) {
+  async function sendText(text, el, value) {
     const clientId = el?.dataset.clientId || crypto.randomUUID();
     if (!el) {
       el = bubble({ from: 'client', text }, 'pending');
@@ -160,13 +179,13 @@
       setMeta(el, '');
     }
     try {
-      const { message } = await api('/api/messages', { method: 'POST', body: JSON.stringify({ text, clientId }) });
+      const { message } = await api('/api/messages', { method: 'POST', body: JSON.stringify(value ? { text: value, label: text, clientId } : { text, clientId }) });
       // se o polling chegou antes, ele já marcou este balão como enviado
       if (!shown.has(message.seq)) { shown.add(message.seq); markSent(el, message); }
     } catch (e) {
       el.classList.replace('pending', 'failed');
       setMeta(el, '');
-      el.onclick = () => { el.onclick = null; sendText(text, el); };
+      el.onclick = () => { el.onclick = null; sendText(text, el, value); };
       if (e.status === 409) poll();
     }
   }

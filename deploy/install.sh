@@ -3,7 +3,7 @@
 # Rodar como root DENTRO da máquina. Rodar de novo = atualizar para a versão mais nova do repositório.
 #
 # Variáveis opcionais: DOMAIN, BRANCH, REPO, HTTPS=1 + EMAIL (certificado Let's Encrypt),
-# PORT (porta interna do app, padrão 38090), e para não perguntar: OPA_INBOUND_URL, OPA_AUTH_TOKEN, OPA_SECURITY_TOKEN, OPA_WEBHOOK_KEY.
+# PORT (porta interna do app, padrão 38090). OPA_URL / OPA_CHANNEL podem ser ajustados em /etc/updown-webchat.env.
 set -euo pipefail
 
 DOMAIN=${DOMAIN:-converse.updown.com.br}
@@ -49,33 +49,12 @@ else
 fi
 echo "Versão: $(git -C "$APP_DIR" log -1 --format='%h %s')"
 
-if [ ! -f "$ENV_FILE" ]; then
-  log "Configuração do Opa! Suite (fica só em $ENV_FILE, legível apenas pelo root)"
-  ask() { # ask VAR "pergunta" [secreto]
-    local v=${!1:-}
-    if [ -z "$v" ]; then
-      if [ -n "${3:-}" ]; then read -rsp "$2: " v </dev/tty; echo; else read -rp "$2: " v </dev/tty; fi
-    fi
-    printf -v "$1" '%s' "$v"
-  }
-  ask OPA_AUTH_TOKEN "Token de autenticação do Opa!" s
-  ask OPA_SECURITY_TOKEN "Token de segurança" s
-  ask OPA_WEBHOOK_KEY "API de envio de mensagens (URL completa ou só o código final)"
-  ask OPA_INBOUND_URL "URL do Opa que recebe as mensagens do cliente (Enter para deixar em branco)"
-  OPA_WEBHOOK_KEY=${OPA_WEBHOOK_KEY##*/}
-  (umask 077; cat >"$ENV_FILE" <<EOF
-OPA_INBOUND_URL=$OPA_INBOUND_URL
-OPA_AUTH_TOKEN=$OPA_AUTH_TOKEN
-OPA_SECURITY_TOKEN=$OPA_SECURITY_TOKEN
-OPA_WEBHOOK_KEY=$OPA_WEBHOOK_KEY
-EOF
-  )
-else
-  echo "Usando a configuração existente em $ENV_FILE"
-fi
-# shellcheck disable=SC1090
-. "$ENV_FILE"
-[ -n "${OPA_INBOUND_URL:-}" ] || warn "OPA_INBOUND_URL vazio: as mensagens não chegarão ao Opa até você preencher em $ENV_FILE e rodar: systemctl restart $APP"
+log "Dependências"
+[ -x /usr/bin/npm ] || apt-get install -y -qq npm >/dev/null
+(cd "$APP_DIR" && /usr/bin/npm ci --omit=dev --no-audit --no-fund --loglevel=error)
+
+# Opcional: OPA_URL e OPA_CHANNEL (o padrão já é o webchat da updown). Os tokens do canal API não são usados.
+[ -f "$ENV_FILE" ] || (umask 077; printf '# OPA_URL=https://opasuite.updown.com.br\n# OPA_CHANNEL=6abd624bfe49f085ce460eb5\n' >"$ENV_FILE")
 
 log "Serviço systemd"
 cat >/etc/systemd/system/$APP.service <<EOF
@@ -207,8 +186,6 @@ cat <<EOF
 
 Pronto!
   Webchat:  $scheme://$DOMAIN/
-  Cadastre no Opa (campo "API de envio de mensagens"):
-            $scheme://$DOMAIN/integracoes/opa/mensagens/$OPA_WEBHOOK_KEY
 
   Logs:       journalctl -u $APP -f
   Configurar: nano $ENV_FILE  &&  systemctl restart $APP
