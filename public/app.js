@@ -214,7 +214,7 @@
   const baseTitle = document.title;
   let unread = 0, audio = null, pushOn = false;
   const canPush = window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && window.Notification;
-  const swReady = canPush ? navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready) : null;
+  const swReady = window.isSecureContext && 'serviceWorker' in navigator ? navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready) : null;
   swReady?.catch(() => {});
   // Inscreve este navegador no Web Push da conversa: o aviso chega mesmo com a aba fechada.
   async function subscribePush() {
@@ -492,6 +492,32 @@
     location.reload();
   }
   $('restart').addEventListener('click', reset);
+
+  // ---------- link /app: instalar como aplicativo ----------
+  // O navegador não deixa instalar sem um toque do usuário: mostramos um botão (Android/PC) ou o passo a passo (iPhone).
+  let installPrompt = null;
+  const installEl = $('install');
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  const ios = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  function showInstallOptions() {
+    $('installBtn').hidden = !installPrompt;
+    $('iosSteps').hidden = !ios || !!installPrompt;
+    $('otherSteps').hidden = ios || !!installPrompt;
+  }
+  function closeInstall() { installEl.hidden = true; history.replaceState(null, '', '/'); $('nome')?.focus({ preventScroll: true }); }
+  addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installPrompt = e; showInstallOptions(); });
+  addEventListener('appinstalled', closeInstall);
+  $('installBtn').onclick = async () => {
+    installPrompt.prompt();
+    await installPrompt.userChoice.catch(() => {});
+    installPrompt = null;
+    closeInstall();
+  };
+  $('installSkip').onclick = closeInstall;
+  if (location.pathname === '/app') {
+    if (standalone) history.replaceState(null, '', '/');
+    else { installEl.hidden = false; showInstallOptions(); }
+  }
 
   // Retoma a conversa salva neste aparelho.
   function resume() {

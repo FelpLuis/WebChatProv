@@ -5,5 +5,19 @@
   "display": "standalone",
   "background_color": "#ecebf4",
   "theme_color": "#1b0688",
-  "icons": [{ "src": "/assets/icon-512.png", "sizes": "512x512", "type": "image/png" }]
+  "icons": [
+    {
+      "src": "/assets/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/assets/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ],
+  "id": "/",
+  "scope": "/",
+  "description": "Fale com o atendimento da updown internet"
 }
