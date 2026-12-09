@@ -4,9 +4,17 @@
   "private": true,
   "description": "Webchat da updown internet integrado ao Opa! Suite",
   "main": "server.js",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "start": "node --env-file-if-exists=.env server.js",
+    "start": "node server.js",
     "test": "node --test"
+  },
+  "dependencies": {
+    "socket.io-client": "^4.8.4"
+  },
+  "devDependencies": {
+    "socket.io": "^4.8.4"
   }
 }

@@ -1,20 +1,19 @@
-// Webchat updown <-> Opa! Suite. Node >= 22, sem dependências.
-// Os tokens do Opa ficam só aqui no servidor; o navegador recebe apenas o token da conversa.
+// Webchat updown <-> Opa! Suite. Node >= 20.
+// Fala com o Opa pelo mesmo protocolo do webchat oficial (socket.io, namespace /webchat):
+// o servidor mantém uma conexão por conversa; o navegador só conhece o token da conversa.
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { io } = require('socket.io-client');
 
 const cfg = {
   port: Number(process.env.PORT) || 3000,
-  // Endpoint do Opa que recebe as mensagens do cliente (canal API), autenticado com OPA_AUTH_TOKEN.
-  opaInboundUrl: process.env.OPA_INBOUND_URL || '',
-  opaAuthToken: process.env.OPA_AUTH_TOKEN || '',
-  // Enviado pelo Opa ao chamar nosso webhook ("Token de segurança").
-  opaSecurityToken: process.env.OPA_SECURITY_TOKEN || '',
-  // Último trecho da "API de envio de mensagens": /integracoes/opa/mensagens/<OPA_WEBHOOK_KEY>
-  opaWebhookKey: process.env.OPA_WEBHOOK_KEY || '',
+  opaUrl: process.env.OPA_URL || 'https://opasuite.updown.com.br',
+  // Token público do canal de webchat (o mesmo do script opa.init do site).
+  opaChannel: process.env.OPA_CHANNEL || '6abd624bfe49f085ce460eb5',
   dataFile: process.env.DATA_FILE || path.join(__dirname, 'data', 'sessions.json'),
+  socketOptions: {}, // testes injetam opções extras aqui
 };
 
 const PUBLIC = path.join(__dirname, 'public');
@@ -23,7 +22,7 @@ const MAX_TEXT = 2000;
 
 // ---------- armazenamento (arquivo JSON) ----------
 // shortcut: um arquivo JSON e um único processo; trocar por banco (Redis/Postgres) se rodar em mais de uma instância.
-let sessions = {}; // token -> sessão
+let sessions = {}; // token -> conversa
 function load() {
   try { sessions = JSON.parse(fs.readFileSync(cfg.dataFile, 'utf8')); } catch { sessions = {}; }
 }
@@ -46,73 +45,101 @@ function addMessage(s, from, text, extra = {}) {
   return m;
 }
 
-const findById = (id) => Object.values(sessions).find((s) => s.id === id);
-const findOpenByPhone = (digits) =>
-  Object.values(sessions).filter((s) => s.status === 'open' && s.telefone === digits)
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+// ---------- Opa (socket.io do webchat) ----------
+const live = new Map(); // token -> socket
 
-// ---------- integração Opa ----------
-// shortcut: formato do payload do canal API do Opa não confirmado (documentação inacessível ao escrever);
-// ajuste só aqui e em parseOpaEvent quando validar com o Opa.
-async function sendToOpa(s, text) {
-  if (!cfg.opaInboundUrl) throw new Error('OPA_INBOUND_URL não configurada');
-  const res = await fetch(cfg.opaInboundUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.opaAuthToken}` },
-    body: JSON.stringify({
-      id: s.id,
-      nome: s.nome,
-      telefone: s.telefone,
-      tipo: 'text',
-      mensagem: text,
-    }),
-    signal: AbortSignal.timeout(15000),
+// Converte uma mensagem do Opa (formato do webchat oficial) em texto + opções de menu.
+function fromOpa(raw) {
+  if (raw.tipo === 'menuInterativo') {
+    const m = raw.menusInterativos ?? raw.mensagem;
+    if (m && typeof m === 'object') {
+      return {
+        text: typeof m.titulo === 'string' ? m.titulo : '',
+        options: (Array.isArray(m.opcoes) ? m.opcoes : []).map((o) => ({ id: String(o.id), text: String(o.texto ?? o.id) })),
+      };
+    }
+  }
+  if (typeof raw.mensagem === 'string' && raw.mensagem) return { text: raw.mensagem };
+  if (raw.tipo === 'localizacao' && raw.mensagem?.fullAddress) return { text: `📍 ${raw.mensagem.fullAddress}` };
+  if (raw.objeto) return { text: `📎 ${raw.objeto.descricao || raw.objeto.nome || 'Arquivo'}` };
+  return { text: '' };
+}
+
+function onOpaMessage(s, raw) {
+  if (!raw || raw.id_user) return; // id_user = mensagem do próprio cliente (eco)
+  const id = raw._id ? String(raw._id) : '';
+  if (id && s.seen.includes(id)) return;
+  const { text, options } = fromOpa(raw);
+  if (!text && !options?.length) return;
+  if (id) s.seen.push(id);
+  addMessage(s, 'agent', text, { ...(options?.length && { options }), ...(raw.id_atend?.nome && { name: raw.id_atend.nome }) });
+}
+
+function closeConversation(token, s) {
+  if (s.status !== 'open') return;
+  s.status = 'closed';
+  addMessage(s, 'system', 'Atendimento encerrado pela equipe updown.');
+  live.get(token)?.close();
+  live.delete(token);
+}
+
+function connectOpa(token, s) {
+  s.seen ||= [];
+  const query = { opa_tipo: 'page', opa_token: s.opaChannel || cfg.opaChannel };
+  if (s.opaSession) query.opa_session = s.opaSession;
+  const sock = io(`${cfg.opaUrl}/webchat`, { query, transports: ['websocket', 'polling'], ...cfg.socketOptions });
+  live.set(token, sock);
+
+  // O Opa devolve a sessão (64 hex) que identifica esta conversa nas reconexões.
+  sock.on('opa_session', (v) => { s.opaSession = query.opa_session = v; save(); });
+  sock.on('opa_channel', (v) => { s.opaChannel = query.opa_token = v; save(); });
+  sock.on('Message', (_a, _b, raw) => onOpaMessage(s, raw));
+  sock.on('customer-service-status', (st) => {
+    const status = st?.status;
+    if (status === 'in-chat') {
+      s.inChat = true;
+      // recupera respostas enviadas enquanto estávamos desconectados
+      sock.emit('webchat:get-customer-service-messages-in-progress', (list) => {
+        if (Array.isArray(list)) list.forEach((raw) => onOpaMessage(s, raw));
+      });
+    }
+    // "finished" chega ao vivo; após reconexão, um atendimento já encerrado volta como can-open/can-continue.
+    if (status === 'finished' || (s.inChat && (status === 'can-open' || status === 'can-continue'))) {
+      closeConversation(token, s);
+    }
   });
-  if (!res.ok) throw new Error(`Opa respondeu ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  sock.on('error', (e) => console.warn('[opa] erro na conversa', s.id, e?.message || e));
+  sock.on('connect_error', (e) => console.warn('[opa] falha de conexão', s.id, e.message));
+  return sock;
 }
 
-function pick(obj, paths) {
-  for (const p of paths) {
-    const v = p.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
-    if (v != null && v !== '') return v;
-  }
-}
+const sendToOpa = (sock, conteudo, dadosLogin) =>
+  sock.emit('mensagem', '', '', { tipo: 'texto', conteudo, ...(dadosLogin && { dadosLogin }) });
 
-// Lê o evento que o Opa envia ao webhook. Aceita os nomes de campo mais prováveis.
-function parseOpaEvent(body) {
-  const id = pick(body, ['id_externo', 'chatId', 'chat_id', 'id_chat', 'id', 'cliente.id', 'contato.id', 'to']);
-  const phone = pick(body, ['telefone', 'numero', 'phone', 'to', 'cliente.telefone', 'contato.telefone']);
-  let text = pick(body, ['mensagem', 'message', 'texto', 'text', 'content', 'body']);
-  if (text && typeof text === 'object') text = pick(text, ['texto', 'text', 'mensagem', 'body', 'conteudo']);
-  const marker = String(pick(body, ['evento', 'event', 'tipo', 'type', 'acao', 'action']) || '');
-  const status = String(pick(body, ['status', 'atendimento.status']) || '');
-  const closed = /finaliz|encerr|clos|end/i.test(marker) || status.toUpperCase() === 'F';
-  return {
-    id: id == null ? '' : String(id),
-    phone: phone == null ? '' : String(phone).replace(/\D/g, ''),
-    text: typeof text === 'string' ? text : '',
-    closed,
-  };
-}
-
-function handleOpaEvent(body) {
-  const ev = parseOpaEvent(body);
-  const s = findById(ev.id) || (ev.phone && findOpenByPhone(ev.phone.replace(/^55(?=\d{10,11}$)/, '')));
-  if (!s) return false;
-  if (ev.text) addMessage(s, 'agent', ev.text.slice(0, 10000));
-  if (ev.closed && s.status === 'open') {
-    s.status = 'closed';
-    addMessage(s, 'system', 'Atendimento encerrado pela equipe updown.');
-  }
-  return true;
+// Abre o atendimento: espera o status inicial do Opa, envia /start com o nome e a 1ª mensagem com nome e telefone.
+function openConversation(token, s) {
+  return new Promise((resolve, reject) => {
+    const sock = connectOpa(token, s);
+    let settled = false;
+    const fail = (msg) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer); sock.close(); live.delete(token); reject(new Error(msg));
+    };
+    const timer = setTimeout(() => fail('Opa não respondeu em 15 s'), 15000);
+    sock.on('error', (e) => { if (e?.message === 'ANONYMOUS_LOGIN_NOT_ALLOWED') fail('login anônimo desativado no canal'); });
+    sock.once('customer-service-status', (st) => {
+      if (st?.status === 'channel-inactive') return fail('canal de webchat inativo no Opa');
+      if (st?.login?.allowed === false) return fail('o canal exige login');
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      sendToOpa(sock, '/start', { nomeUsuario: s.nome });
+      sendToOpa(sock, s.messages[0].text);
+      resolve();
+    });
+  });
 }
 
 // ---------- utilidades HTTP ----------
-function safeEqual(a, b) {
-  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
-  return x.length === y.length && crypto.timingSafeEqual(x, y);
-}
-
 function send(res, code, data) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(data));
@@ -149,10 +176,11 @@ const ip = (req) => (req.headers['x-forwarded-for'] || '').split(',')[0].trim() 
 
 function auth(req) {
   const t = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-  return t && Object.hasOwn(sessions, t) ? sessions[t] : null;
+  return t && Object.hasOwn(sessions, t) ? [t, sessions[t]] : [];
 }
 
 const publicView = (s) => ({ id: s.id, nome: s.nome, status: s.status, createdAt: s.createdAt });
+const publicMsg = ({ seq, from, text, at, clientId, options, name }) => ({ seq, from, text, at, clientId, options, name });
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -185,24 +213,25 @@ async function route(req, res) {
 
     const token = crypto.randomBytes(32).toString('hex');
     const now = new Date().toISOString();
-    const s = { id: crypto.randomUUID(), nome, telefone, status: 'open', createdAt: now, updatedAt: now, messages: [] };
-    const first = `Nome: ${nome}\nTelefone: ${telefone}`;
-    try { await sendToOpa(s, first); } catch (e) {
+    const s = { id: crypto.randomUUID(), nome, telefone, status: 'open', createdAt: now, updatedAt: now, messages: [], seen: [] };
+    const fone = telefone.replace(/^(\d\d)(\d{4,5})(\d{4})$/, '($1) $2-$3');
+    addMessage(s, 'client', `Nome: ${nome}\nTelefone: ${fone}`);
+    try { await openConversation(token, s); } catch (e) {
       console.error('[opa] falha ao abrir conversa:', e.message);
       return send(res, 502, { error: 'Não foi possível conectar ao atendimento. Tente novamente.' });
     }
     sessions[token] = s;
-    addMessage(s, 'client', first);
-    return send(res, 201, { token, session: publicView(s), messages: s.messages });
+    save();
+    return send(res, 201, { token, session: publicView(s), messages: s.messages.map(publicMsg) });
   }
 
   if (p === '/api/messages') {
-    const s = auth(req);
+    const [token, s] = auth(req);
     if (!s) return send(res, 401, { error: 'Conversa não encontrada.' });
 
     if (req.method === 'GET') {
       const after = Number(url.searchParams.get('after')) || 0;
-      return send(res, 200, { session: publicView(s), messages: s.messages.slice(after) });
+      return send(res, 200, { session: publicView(s), messages: s.messages.slice(after).map(publicMsg) });
     }
     if (req.method === 'POST') {
       if (s.status !== 'open') return send(res, 409, { error: 'Este atendimento foi encerrado.' });
@@ -210,31 +239,14 @@ async function route(req, res) {
       const body = await readJson(req);
       const text = String(body.text || '').trim();
       if (!text || text.length > MAX_TEXT) return send(res, 400, { error: 'Mensagem vazia ou muito longa.' });
-      try { await sendToOpa(s, text); } catch (e) {
-        console.error('[opa] falha ao enviar mensagem:', e.message);
-        return send(res, 502, { error: 'Mensagem não enviada.' });
-      }
-      const m = addMessage(s, 'client', text, { clientId: String(body.clientId || '').slice(0, 64) });
-      return send(res, 201, { message: m });
+      // Opção de menu: o Opa espera o id da opção; o cliente vê o texto dela.
+      const label = String(body.label || '').trim().slice(0, 200);
+      const sock = live.get(token);
+      if (!sock?.connected) return send(res, 503, { error: 'Reconectando ao atendimento. Tente novamente.' });
+      sendToOpa(sock, text);
+      const m = addMessage(s, 'client', label || text, { clientId: String(body.clientId || '').slice(0, 64) });
+      return send(res, 201, { message: publicMsg(m) });
     }
-  }
-
-  // Webhook "API de envio de mensagens": o Opa entrega aqui as respostas do atendente e o encerramento.
-  const hook = p.match(/^\/integracoes\/opa\/mensagens\/([^/]+)$/);
-  if (hook && req.method === 'POST') {
-    if (!cfg.opaWebhookKey || !safeEqual(hook[1], cfg.opaWebhookKey)) return send(res, 404, { error: 'Não encontrado' });
-    const body = await readJson(req);
-    const given = (req.headers.authorization || '').replace(/^Bearer\s+/i, '') ||
-      req.headers['x-token'] || req.headers.token || body.token || '';
-    if (!cfg.opaSecurityToken || !safeEqual(given, cfg.opaSecurityToken)) {
-      console.warn('[opa] webhook recusado: token de segurança ausente ou inválido');
-      return send(res, 401, { error: 'Token inválido' });
-    }
-    const { token, ...logged } = body;
-    console.log('[opa] webhook', JSON.stringify(logged).slice(0, 1000));
-    const ok = handleOpaEvent(body);
-    if (!ok) console.warn('[opa] webhook sem conversa correspondente');
-    return send(res, 200, { ok });
   }
 
   if (req.method === 'GET' || req.method === 'HEAD') return serveStatic(req, res);
@@ -250,13 +262,16 @@ function createServer() {
   });
 }
 
-if (require.main === module) {
-  load();
-  for (const k of ['opaInboundUrl', 'opaAuthToken', 'opaSecurityToken', 'opaWebhookKey']) {
-    if (!cfg[k]) console.warn(`[config] ${k} não definido — veja .env.example`);
-  }
-  const host = process.env.HOST || undefined; // em produção HOST=127.0.0.1: só o nginx acessa (o X-Forwarded-For vem dele)
-  createServer().listen(cfg.port, host, () => console.log(`Webchat updown em http://${host || "localhost"}:${cfg.port}`));
+// Reabre a conexão com o Opa das conversas que estavam em andamento.
+function resumeOpen() {
+  for (const [token, s] of Object.entries(sessions)) if (s.status === 'open') connectOpa(token, s);
 }
 
-module.exports = { createServer, parseOpaEvent, cfg, load, _sessions: () => sessions };
+if (require.main === module) {
+  load();
+  resumeOpen();
+  const host = process.env.HOST || undefined; // em produção HOST=127.0.0.1: só o proxy acessa (o X-Forwarded-For vem dele)
+  createServer().listen(cfg.port, host, () => console.log(`Webchat updown em http://${host || 'localhost'}:${cfg.port} → Opa ${cfg.opaUrl}`));
+}
+
+module.exports = { createServer, cfg, load, resumeOpen, fromOpa, _sessions: () => sessions, _live: live };

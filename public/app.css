@@ -207,3 +207,19 @@ body {
     box-shadow: 0 10px 40px rgba(1,1,122,.25);
   }
 }
+
+/* Nome do atendente e opções de menu do bot */
+.msg .name { font-size: 12.5px; font-weight: 600; color: var(--blue); margin-bottom: 2px; }
+.options { clear: both; display: grid; margin: 12px -8px -8px -9px; border-top: 1px solid #e9edef; }
+.options button {
+  font: inherit;
+  font-size: 14.5px;
+  padding: 10px 12px;
+  border: 0;
+  border-top: 1px solid #e9edef;
+  background: transparent;
+  color: var(--blue);
+  cursor: pointer;
+}
+.options button:first-child { border-top: 0; }
+.options button:active { background: #f0f2f5; }
