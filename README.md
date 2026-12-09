@@ -20,6 +20,8 @@ Não usa os tokens do "canal API".
    celular), mesmo com a aba fechada ou o celular bloqueado. Exige HTTPS e que o cliente permita notificações.
    As chaves VAPID são criadas sozinhas em `vapid.json`, na pasta dos dados (não apague: invalida as inscrições).
    No iPhone (iOS 16.4+) só funciona com o site adicionado à Tela de Início.
+6. **Link de instalação:** `https://converse.updown.com.br/app` mostra a tela "instalar app" (botão no Android/PC,
+   passo a passo no iPhone) e depois segue para o webchat. Instalação exige HTTPS.
 
 ## Rodar localmente
 

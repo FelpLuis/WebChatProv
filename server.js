@@ -299,7 +299,7 @@ const TYPES = {
 };
 function serveStatic(req, res) {
   const url = decodeURIComponent(new URL(req.url, 'http://x').pathname);
-  const file = path.join(PUBLIC, url === '/' ? 'index.html' : url);
+  const file = path.join(PUBLIC, url === '/' || url === '/app' ? 'index.html' : url); // /app: link de instalação
   if (!file.startsWith(PUBLIC + path.sep)) return send(res, 404, { error: 'Não encontrado' });
   fs.readFile(file, (err, buf) => {
     if (err) return send(res, 404, { error: 'Não encontrado' });
