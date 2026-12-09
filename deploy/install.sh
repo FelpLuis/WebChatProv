@@ -30,11 +30,13 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq ca-certificates curl git >/dev/null
 [ "$PROXY" = nginx ] && apt-get install -y -qq nginx >/dev/null
-if ! node -v 2>/dev/null | grep -qE '^v(2[0-9]|[3-9][0-9])\.'; then # o servidor roda em Node 20+
+# Sempre o node do sistema: um node instalado via nvm em /root não é acessível ao usuário do serviço.
+NODE=/usr/bin/node
+if ! "$NODE" -v 2>/dev/null | grep -qE '^v(2[0-9]|[3-9][0-9])\.'; then # o servidor roda em Node 20+
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null
   apt-get install -y -qq nodejs >/dev/null
 fi
-echo "Node $(node -v)"
+echo "Node $("$NODE" -v) ($NODE)"
 
 log "Baixando o código ($BRANCH)"
 id "$APP" >/dev/null 2>&1 || useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$APP"
@@ -88,7 +90,7 @@ Group=$APP
 WorkingDirectory=$APP_DIR
 EnvironmentFile=$ENV_FILE
 Environment=HOST=127.0.0.1 PORT=$PORT DATA_FILE=$DATA_DIR/sessions.json
-ExecStart=$(command -v node) $APP_DIR/server.js
+ExecStart=$NODE $APP_DIR/server.js
 Restart=always
 RestartSec=3
 NoNewPrivileges=true
@@ -189,8 +191,12 @@ fi
 fi
 
 log "Verificando"
-for _ in $(seq 1 15); do curl -fsS -o /dev/null "http://127.0.0.1:$PORT/" && break; sleep 1; done
-curl -fsS -o /dev/null "http://127.0.0.1:$PORT/" || { warn "O serviço não respondeu. Veja: journalctl -u $APP -n 50"; exit 1; }
+for _ in $(seq 1 15); do curl -fs -o /dev/null "http://127.0.0.1:$PORT/" && break; sleep 1; done
+if ! curl -fs -o /dev/null "http://127.0.0.1:$PORT/"; then
+  warn "O serviço não respondeu. Últimas linhas do log:"
+  journalctl -u "$APP" -n 25 --no-pager || true
+  exit 1
+fi
 curl -fsS -o /dev/null -H "Host: $DOMAIN" http://127.0.0.1/ || { warn "$PROXY não respondeu para $DOMAIN"; exit 1; }
 echo "Serviço e $PROXY OK."
 resolved=$(getent ahostsv4 "$DOMAIN" | awk 'NR==1{print $1}' || true)
