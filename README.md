@@ -8,14 +8,18 @@ O servidor fala com o Opa pelo **mesmo protocolo do webchat oficial** (socket.io
 `https://opasuite.updown.com.br`, namespace `/webchat`, com o token público do canal `6abd624bfe49f085ce460eb5`).
 Não usa os tokens do "canal API".
 
-1. O cliente informa **nome e telefone**. O servidor abre o atendimento no Opa (`/start` com o nome) e envia a
-   1ª mensagem: `Nome: …` / `Telefone: …`.
+1. O cliente informa **nome e telefone**. O servidor abre o atendimento no Opa (`/start` com
+   `Nome - (DD) telefone` como nome do contato).
 2. O navegador recebe um **token de conversa** (64 caracteres hex, guardado no aparelho). Com ele o cliente
    envia mensagens (`POST /api/messages`) e recebe as respostas (`GET /api/messages`, a cada 3 s).
 3. O servidor mantém uma conexão com o Opa por conversa; respostas do atendente e menus do bot (exibidos como
    botões) chegam por ela. Se o servidor reiniciar, ele reconecta com a sessão do Opa e recupera o que perdeu.
 4. Quando o atendente **encerra** o atendimento no Opa, a conversa é fechada e o token deixa de aceitar mensagens.
    O cliente vê "Atendimento encerrado" e pode iniciar outra conversa.
+5. **Notificações:** cada mensagem do atendente gera um Web Push (pop-up no PC, barra de notificações no
+   celular), mesmo com a aba fechada ou o celular bloqueado. Exige HTTPS e que o cliente permita notificações.
+   As chaves VAPID são criadas sozinhas em `vapid.json`, na pasta dos dados (não apague: invalida as inscrições).
+   No iPhone (iOS 16.4+) só funciona com o site adicionado à Tela de Início.
 
 ## Rodar localmente
 

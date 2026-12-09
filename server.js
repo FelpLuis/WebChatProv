@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { io } = require('socket.io-client');
+const webpush = require('web-push');
 
 const cfg = {
   port: Number(process.env.PORT) || 3000,
@@ -13,7 +14,10 @@ const cfg = {
   // Token público do canal de webchat (o mesmo do script opa.init do site).
   opaChannel: process.env.OPA_CHANNEL || '6abd624bfe49f085ce460eb5',
   dataFile: process.env.DATA_FILE || path.join(__dirname, 'data', 'sessions.json'),
+  // Contato exigido pelo protocolo Web Push (VAPID): URL do site ou mailto:.
+  pushSubject: process.env.PUSH_SUBJECT || 'https://converse.updown.com.br',
   socketOptions: {}, // testes injetam opções extras aqui
+  pushSend: (sub, payload) => webpush.sendNotification(sub, payload, { TTL: 3600, urgency: 'high' }),
 };
 
 const PUBLIC = path.join(__dirname, 'public');
@@ -44,6 +48,41 @@ function addMessage(s, from, text, extra = {}) {
   s.updatedAt = m.at;
   save();
   return m;
+}
+
+// ---------- notificações Web Push (chegam com a aba fechada / celular bloqueado) ----------
+// Chaves VAPID geradas na primeira execução e guardadas ao lado do arquivo de dados.
+let vapidKeys;
+function vapid() {
+  if (vapidKeys) return vapidKeys;
+  const f = path.join(path.dirname(cfg.dataFile), 'vapid.json');
+  try { vapidKeys = JSON.parse(fs.readFileSync(f, 'utf8')); } catch {
+    vapidKeys = webpush.generateVAPIDKeys();
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, JSON.stringify(vapidKeys), { mode: 0o600 });
+  }
+  webpush.setVapidDetails(cfg.pushSubject, vapidKeys.publicKey, vapidKeys.privateKey);
+  return vapidKeys;
+}
+// Só serviços de push dos navegadores: o servidor faz POST no endpoint, então não aceitamos URL qualquer.
+const PUSH_HOSTS = /(^|\.)(fcm\.googleapis\.com|push\.services\.mozilla\.com|notify\.windows\.com|push\.apple\.com)$/;
+function validSub(sub) {
+  try {
+    const u = new URL(sub.endpoint);
+    return u.protocol === 'https:' && PUSH_HOSTS.test(u.hostname) && typeof sub.keys?.p256dh === 'string' && typeof sub.keys?.auth === 'string'
+      && sub.endpoint.length < 1024 && sub.keys.p256dh.length < 200 && sub.keys.auth.length < 100;
+  } catch { return false; }
+}
+function pushTo(s, title, body) {
+  if (!s.push?.length) return;
+  vapid();
+  const payload = JSON.stringify({ title, body: body.slice(0, 140) });
+  for (const sub of s.push) {
+    Promise.resolve().then(() => cfg.pushSend(sub, payload)).catch((e) => {
+      if (e.statusCode === 404 || e.statusCode === 410) { s.push = s.push.filter((x) => x !== sub); save(); } // inscrição expirou
+      else console.error('[push] falha:', e.statusCode || e.message);
+    });
+  }
 }
 
 // ---------- Opa (socket.io do webchat) ----------
@@ -101,7 +140,7 @@ function onOpaMessage(s, raw) {
     return;
   }
   if (!m.text && !m.options?.length && !m.attachment && !m.location) return;
-  addMessage(s, 'agent', m.text, {
+  const msg = addMessage(s, 'agent', m.text, {
     ...(raw._id && { opaId: String(raw._id) }),
     ...(m.options?.length && { options: m.options }),
     ...(m.attachment && { attachment: m.attachment }),
@@ -109,12 +148,15 @@ function onOpaMessage(s, raw) {
     ...(quoteOf(s, m.quotedOpaId) && { quote: quoteOf(s, m.quotedOpaId) }),
     ...(raw.id_atend?.nome && { name: raw.id_atend.nome }),
   });
+  pushTo(s, msg.name || 'updown internet', msg.text?.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').trim()
+    || (msg.attachment ? '📎 ' + msg.attachment.name : msg.location ? '📍 Localização' : msg.options ? 'Escolha uma opção' : 'Nova mensagem'));
 }
 
 function closeConversation(token, s) {
   if (s.status !== 'open') return;
   s.status = 'closed';
   addMessage(s, 'system', 'Atendimento encerrado pela equipe updown.');
+  pushTo(s, 'updown internet', 'Atendimento encerrado.');
   live.get(token)?.close();
   live.delete(token);
 }
@@ -292,6 +334,18 @@ async function route(req, res) {
     sessions[token] = s;
     save();
     return send(res, 201, { token, session: publicView(s), messages: s.messages.map(publicMsg) });
+  }
+
+  if (req.method === 'GET' && p === '/api/push/key') return send(res, 200, { key: vapid().publicKey });
+  if (req.method === 'POST' && p === '/api/push') {
+    const [, s] = auth(req);
+    if (!s) return send(res, 401, { error: 'Conversa não encontrada.' });
+    const { subscription: sub } = await readJson(req);
+    if (!validSub(sub)) return send(res, 400, { error: 'Inscrição inválida.' });
+    const clean = { endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } };
+    s.push = [clean, ...(s.push || []).filter((x) => x.endpoint !== sub.endpoint)].slice(0, 3);
+    save();
+    return send(res, 201, { ok: true });
   }
 
   if (p === '/api/messages') {
