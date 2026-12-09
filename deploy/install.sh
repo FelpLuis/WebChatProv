@@ -95,10 +95,15 @@ systemctl enable -q "$APP"
 systemctl restart "$APP"
 
 log "nginx para $DOMAIN"
+LISTEN6="listen [::]:80;"
+if [ ! -e /proc/net/if_inet6 ]; then # container sem IPv6: o nginx não sobe com "listen [::]"
+  LISTEN6=""
+  [ -f /etc/nginx/sites-available/default ] && sed -i 's/^\(\s*listen \[::\]\)/#\1/' /etc/nginx/sites-available/default
+fi
 cat >/etc/nginx/sites-available/$APP <<EOF
 server {
     listen 80;
-    listen [::]:80;
+    $LISTEN6
     server_name $DOMAIN;
     client_max_body_size 64k;
 
