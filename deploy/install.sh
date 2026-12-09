@@ -3,7 +3,7 @@
 # Rodar como root DENTRO da máquina. Rodar de novo = atualizar para a versão mais nova do repositório.
 #
 # Variáveis opcionais: DOMAIN, BRANCH, REPO, HTTPS=1 + EMAIL (certificado Let's Encrypt),
-# e para não perguntar: OPA_INBOUND_URL, OPA_AUTH_TOKEN, OPA_SECURITY_TOKEN, OPA_WEBHOOK_KEY.
+# PORT (porta interna do app, padrão 3080), e para não perguntar: OPA_INBOUND_URL, OPA_AUTH_TOKEN, OPA_SECURITY_TOKEN, OPA_WEBHOOK_KEY.
 set -euo pipefail
 
 DOMAIN=${DOMAIN:-converse.updown.com.br}
@@ -14,7 +14,9 @@ APP=updown-webchat
 APP_DIR=/opt/$APP
 DATA_DIR=/var/lib/$APP
 ENV_FILE=/etc/$APP.env
-PORT=3000
+# mantém a porta da instalação anterior nas atualizações
+PORT=${PORT:-$(sed -n "s/.* PORT=\([0-9]*\).*/\1/p" /etc/systemd/system/updown-webchat.service 2>/dev/null)}
+PORT=${PORT:-3080}
 
 log() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m[aviso] %s\033[0m\n' "$*"; }
@@ -24,7 +26,7 @@ log "Instalando pacotes (git, nginx, Node.js 22)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq ca-certificates curl git nginx >/dev/null
-if ! node -v 2>/dev/null | grep -qE '^v(2[2-9]|[3-9][0-9])\.'; then
+if ! node -v 2>/dev/null | grep -qE '^v(2[0-9]|[3-9][0-9])\.'; then # o servidor roda em Node 20+
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null
   apt-get install -y -qq nodejs >/dev/null
 fi
@@ -92,6 +94,12 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable -q "$APP"
+systemctl stop "$APP" 2>/dev/null || true
+busy() { ss -ltnpH "sport = :$1"; }
+if [ -n "$(busy "$PORT")" ]; then
+  warn "A porta $PORT já está em uso por outro programa:"; busy "$PORT"
+  echo "Rode de novo escolhendo outra porta, ex.: PORT=3090 bash $APP_DIR/deploy/install.sh"; exit 1
+fi
 systemctl restart "$APP"
 
 log "nginx para $DOMAIN"
@@ -119,7 +127,21 @@ EOF
 ln -sf /etc/nginx/sites-available/$APP /etc/nginx/sites-enabled/$APP
 nginx -t -q
 systemctl enable -q nginx
-systemctl reload nginx || systemctl restart nginx
+other80=$(busy 80 | grep -v '"nginx"' || true)
+if [ -n "$other80" ]; then
+  warn "A porta 80 está ocupada por outro servidor web, então o nginx não consegue subir:"
+  echo "$other80"
+  cat <<MSG
+Escolha uma opção:
+  a) Se esse programa não é usado: pare e desative-o (ex.: systemctl disable --now apache2) e rode este script de novo.
+  b) Se ele serve outros sites: configure nele um proxy de converse.updown.com.br para http://127.0.0.1:$PORT.
+MSG
+  exit 1
+fi
+if ! { systemctl reload nginx 2>/dev/null || systemctl restart nginx; }; then
+  journalctl -u nginx -n 20 --no-pager || true
+  exit 1
+fi
 if command -v ufw >/dev/null && ufw status | grep -q active; then ufw allow 'Nginx Full' >/dev/null; fi
 
 if [ "${HTTPS:-0}" = 1 ]; then
